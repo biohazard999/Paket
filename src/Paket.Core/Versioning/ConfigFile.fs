@@ -6,7 +6,7 @@ open System.Security.Cryptography
 open System.Text
 open System.IO
 
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 open Paket.Core.Common
 open Paket.Domain
 open Paket.Xml
@@ -22,14 +22,14 @@ let private getConfigNode (nodeName : string) =
             try 
                 use f = File.OpenRead(Constants.PaketConfigFile)
                 doc.Load f
-                ok doc.DocumentElement
-            with _ -> fail ConfigFileParseError
+                Ok doc.DocumentElement
+            with _ -> Error ConfigFileParseError
         else
             let element = doc.CreateElement rootElement
             doc.AppendChild element |> ignore
-            ok element
+            Ok element
 
-    trial {
+    result {
         let! root = rootNode
         let node = 
             match root |> getNode nodeName with
@@ -40,7 +40,7 @@ let private getConfigNode (nodeName : string) =
     }
 
 let private saveConfigNode (node : XmlNode) =
-    trial {
+    result {
         do! createDir Constants.PaketConfigFolder
         do! saveNormalizedXml Constants.PaketConfigFile node.OwnerDocument
     }
@@ -51,6 +51,12 @@ let DecryptNuget (encrypted : string) =
 
 let private readPassword (message : string) : string = 
     Console.Write message
+    // Console.ReadKey requires an interactive console. When input is redirected
+    // (e.g. piped input, or some shells like Git Bash on Windows), it throws
+    // InvalidOperationException. Fall back to a plain ReadLine in that case.
+    if Console.IsInputRedirected then
+        Console.ReadLine()
+    else
     let mutable continueLooping = true
     let mutable password = ""
     while continueLooping do
@@ -115,10 +121,24 @@ let checkCredentials(url, cred) =
             true
         with _ -> false
 
-let getSourceNodes (credentialsNode : XmlNode) source nodeType = 
+/// Normalizes a source URL for credential-lookup comparisons only (does not change what URL is
+/// actually used for requests). Strips a trailing slash and a "www." host prefix so that e.g.
+/// credentials stored for "https://www.nuget.org" are found when looking up "https://nuget.org"
+/// and vice versa (see https://github.com/fsprojects/Paket/issues/3843).
+let private normalizeSourceForComparison (source : string) =
+    let source = source.TrimEnd([|'/'|])
+    let wwwPrefix = "://www."
+    let idx = source.IndexOf(wwwPrefix, StringComparison.OrdinalIgnoreCase)
+    if idx >= 0 then
+        source.Remove(idx + 3, 4) // remove "www." while keeping the leading "://"
+    else
+        source
+
+let getSourceNodes (credentialsNode : XmlNode) (source : string) nodeType = 
+    let source = normalizeSourceForComparison source
     sprintf "//%s" nodeType |> credentialsNode.SelectNodes
     |> Seq.cast<XmlElement>
-    |> Seq.filter (fun n -> n.Attributes.["source"].Value = source)
+    |> Seq.filter (fun n -> normalizeSourceForComparison n.Attributes.["source"].Value = source)
     |> Seq.toList
 
 let private getCredentialsNode = lazy(getConfigNode "credentials" |> returnOrFail)
@@ -140,7 +160,7 @@ let GetAuthenticationProvider (source : string) =
     AuthProvider.ofFunction (fun _ -> GetAuthenticationForUrl(source,source))
 
 let AddCredentials (source, username, password, authType) = 
-    trial { 
+    result {
         let! credentialsNode = getConfigNode "credentials"
         let newCredentials = 
             match getSourceNodes credentialsNode source "credential" |> List.tryHead with
@@ -158,7 +178,7 @@ let AddCredentials (source, username, password, authType) =
     }
 
 let AddToken (source, token) =
-    trial {
+    result {
         let! credentialsNode = getConfigNode "credentials"
         let newToken = 
             match getSourceNodes credentialsNode source "token" |> List.tryHead with

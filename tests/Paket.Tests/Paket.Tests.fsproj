@@ -2,25 +2,20 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Library</OutputType>
-    <TargetFrameworks>net461;net9</TargetFrameworks>
-    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <TargetFramework>net10.0</TargetFramework>
     <!-- these two properties are set for some tests around assembly metadata parsing.
          they're written to the generated AssemblyInfo.fs -->
     <Authors>Two,Authors</Authors>
     <Description>A description</Description>
   </PropertyGroup>
-  <PropertyGroup Condition=" '$(TargetFramework)' != 'net461'">
-    <DefineConstants>WEBPROXY_NETSTANDARD;TESTSUITE_RUNS_ON_DOTNETCORE;NO_UNIT_PLATFORMATTRIBUTE;NO_UNIT_TIMEOUTATTRIBUTE;@(DefineConstants)</DefineConstants>
-  </PropertyGroup>
   <ItemGroup>
     <Compile Include="FsiExtension.fs" />
-    <Compile Include="..\..\paket-files\forki\FsUnit\FsUnit.fs">
-      <Paket>True</Paket>
-      <Link>FsUnit.fs</Link>
-    </Compile>
+    <Compile Include="FsUnit.fs" />
     <None Include="paket.references" />
     <Compile Include="TestHelpers.fs" />
     <Compile Include="UtilsSpecs.fs" />
+    <Compile Include="GitHandlingSpecs.fs" />
+    <Compile Include="GlobbingSpecs.fs" />
     <Compile Include="AesSpecs.fs" />
     <Compile Include="Versioning\PackageSourceSpecs.fs" />
     <Compile Include="Versioning\PlatformMatchingSpecs.fs" />
@@ -83,12 +78,14 @@
     <TestAsset Include="NuGetOData\Rx-PlatformServices.xml" />
     <TestAsset Include="NuGetOData\EasyNetQ.xml" />
     <TestAsset Include="NuGetOData\BenchmarkDotNet-UnknownFramework.xml" />
+    <TestAsset Include="NuGetOData\NoDependenciesNode.xml" />
     <Compile Include="NuGetOData\ODataSpecs.fs" />
     <TestAsset Include="NuGetConfig\ClearTextPasswordConfig.xml" />
     <TestAsset Include="NuGetConfig\PasswordConfig.xml" />
     <Compile Include="NuGetConfig\NuGetConfigSpecs.fs" />
     <TestAsset Include="NuGetConfig\ConfigWithDisabledFeed.xml" />
     <TestAsset Include="NuGetConfig\ConfigWithDisabledFeedFromUpstream.xml" />
+    <Compile Include="PackageManagement\NugetConvertSpecs.fs" />
     <Compile Include="DependenciesFile\VersionRangeSpecs.fs" />
     <Compile Include="DependenciesFile\VersionRequirementSpecs.fs" />
     <Compile Include="DependenciesFile\ParserSpecs.fs" />
@@ -96,6 +93,7 @@
     <Compile Include="DependenciesFile\AddPackageSpecs.fs" />
     <Compile Include="DependenciesFile\RemovePackageSpecs.fs" />
     <Compile Include="DependenciesFile\DependencyChangesSpecs.fs" />
+    <Compile Include="DependenciesFile\CliToolNoopSpecs.fs" />
     <Compile Include="DependenciesFile\GroupNameSpecs.fs" />
     <Compile Include="DependenciesFile\AddGithubFilesSpecs.fs" />
     <Compile Include="DependenciesFile\AddGitFilesSpecs.fs" />
@@ -125,9 +123,11 @@
     <Compile Include="Lockfile\QuerySpecs.fs" />
     <Compile Include="Lockfile\ParserWithMultipleSourcesSpecs.fs" />
     <Compile Include="ReferencesFile\ReferencesFileSpecs.fs" />
+    <Compile Include="PaketConfigFiles\SolutionFileSpecs.fs" />
     <Compile Include="LocalFile\LocalFileSpecs.fs" />
     <Compile Include="Simplifier\BasicScenarioSpecs.fs" />
     <TestAsset Include="ProjectFile\TestData\MicrosoftNetSdkWithTargetFrameworkAndOutputPath.csprojtest" />
+    <TestAsset Include="ProjectFile\TestData\CompileRemoveOnly.csprojtest" />
     <TestAsset Include="ProjectFile\TestData\EmptyFsharpGuid.fsprojtest" />
     <TestAsset Include="ProjectFile\TestData\EmptyVbGuid.vbprojtest" />
     <TestAsset Include="ProjectFile\TestData\EmptyPyGuid.pyprojtest" />
@@ -164,6 +164,9 @@
     <Compile Include="ProjectFile\LocalizationSpecs.fs" />
     <Compile Include="ProjectFile\UpdateFromNugetSpecs.fs" />
     <Compile Include="ProjectFile\ReadPropertySpecs.fs" />
+    <Compile Include="ProjectFile\FindAllProjectFilesSpecs.fs" />
+    <Compile Include="ProjectFile\InstallForDotnetSDKSpecs.fs" />
+    <Compile Include="InstallProcess\FSharpCoreRedirectsWarningSpecs.fs" />
     <Compile Include="InstallModel\FrameworkIdentifierSpecs.fs" />
     <None Include="InstallModel\runtimeJsonMsNetCorePlatforms2_2_1.json" />
     <None Include="InstallModel\runtimeJsonMsNetCoreTargets2_1_0.json" />
@@ -201,15 +204,18 @@
     <Compile Include="InstallModel\BindingRedirect.fs" />
     <Compile Include="InstallModel\InstallNuGetContentsTests.fs" />
     <Compile Include="InstallModel\PaketPropsTests.fs" />
+    <Compile Include="InstallModel\RestoreTargetsSpecs.fs" />
     <Compile Include="Packaging\PackageProcessSpecs.fs" />
+    <Compile Include="Packaging\NupkgWriterSpecs.fs" />
+    <Compile Include="Packaging\AssemblyMetadataSpecs.fs" />
     <Compile Include="Packaging\NuspecWriterSpecs.fs" />
     <Compile Include="Packaging\TemplateFileParsing.fs" />
     <Compile Include="Packaging\RemotePushUrlSpecs.fs" />
     <Compile Include="ScriptGeneration\LoadingScriptTests.fs" />
+    <Compile Include="ScriptGeneration\DependencyOrderTests.fs" />
     <Compile Include="Performance\EventBoundarySpecs.fs" />
     <Compile Include="Performance\BackgroundMapBuilder.fs" />
     <Compile Include="CommandsCheck.fs" />
-    <Content Include="App.config" />
   </ItemGroup>
 
   <Target Name="AddTestAssetAsNoneItems" BeforeTargets="PrepareForBuild">

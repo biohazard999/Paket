@@ -10,7 +10,6 @@ open System.Text
 open Paket
 open Paket.Logging
 open Paket.Constants
-open Chessie.ErrorHandling
 open Paket.Domain
 
 open System.Threading
@@ -26,8 +25,8 @@ let thirdOf3 (_,_,v) = v
 let rethrowf f inner fmt =
     ksprintf (fun msg -> raise (f(msg,inner))) fmt
 
-/// Adds quotes around the string
-/// [omit]
+/// <summary>Adds quotes around the string</summary>
+/// <exclude/>
 let quote (str:string) = "\"" + str.Replace("\"","\\\"") + "\""
 
 
@@ -53,7 +52,11 @@ let inline tryGet (key:^k) this =
 let inline internal memoizeByExt (getKey : 'a -> 'key) (f: 'a -> 'b) : ('a -> 'b) * ('key * 'b -> unit) =
     let cache = System.Collections.Concurrent.ConcurrentDictionary<'key, 'b>()
     (fun (x: 'a) ->
-        cache.GetOrAdd(getKey x, fun _ -> f x)),
+        let key = getKey x
+        // look the key up first, so that a hit allocates no closure
+        match cache.TryGetValue key with
+        | true, value -> value
+        | _ -> cache.GetOrAdd(key, fun _ -> f x)),
     (fun (key, c) ->
         cache.TryAdd(key, c) |> ignore)
 
@@ -69,10 +72,10 @@ type MemoizeAsyncExResult<'TResult, 'TCached> =
 let internal memoizeAsyncEx (f: 'iext -> 'i -> Async<'o * 'oext>) =
     let cache = ConcurrentDictionary<'i, Task<'o>>()
     let handle (ex:'iext) (x:'i) : MemoizeAsyncExResult<'oext, 'o> =
-        let mutable tcs_result = null
+        let mutable tcs_result : TaskCompletionSource<'o * 'oext> = null
         let task_cached = cache.GetOrAdd(x, fun x ->
-            tcs_result <- TaskCompletionSource()
-            let tcs = TaskCompletionSource()
+            tcs_result <- TaskCompletionSource<'o * 'oext>()
+            let tcs = TaskCompletionSource<'o>()
 
             Async.Start (async {
                 try
@@ -117,21 +120,16 @@ let TimeSpanToReadableString(span:TimeSpan) =
     else "0 milliseconds"
 
 let GetHomeDirectory() =
-#if DOTNETCORE
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-#else
-    if  Environment.OSVersion.Platform = PlatformID.Unix || Environment.OSVersion.Platform = PlatformID.MacOSX then
-        Environment.GetEnvironmentVariable "HOME"
-    else
-        Environment.ExpandEnvironmentVariables "%HOMEDRIVE%%HOMEPATH%"
-#endif
 
 type PathReference =
     | AbsolutePath of string
     | RelativePath of string
 
 let normalizeLocalPath (path:string) =
-    if path.StartsWith "~/" then
+    if path = "~" then
+        AbsolutePath (GetHomeDirectory())
+    elif path.StartsWith "~/" || path.StartsWith "~\\" then
         AbsolutePath (Path.Combine(GetHomeDirectory(), path.Substring 2))
     elif Path.IsPathRooted path then
         AbsolutePath path
@@ -167,9 +165,9 @@ let createDir path =
     try
         let dir = DirectoryInfo path
         if not dir.Exists then dir.Create()
-        ok ()
+        Ok ()
     with _ ->
-        DirectoryCreateError path |> fail
+        DirectoryCreateError path |> Error
 
 let rec emptyDir (dirInfo:DirectoryInfo) =
     if dirInfo.Exists then
@@ -213,14 +211,14 @@ let getFileEncoding path =
     use fs = new FileStream (path, FileMode.Open, FileAccess.Read)
     fs.Read (bom, 0, 4) |> ignore
     match bom with
-    | [| 0x2buy ; 0x2fuy ; 0x76uy ; _      |] -> Encoding.UTF7
     | [| 0xefuy ; 0xbbuy ; 0xbfuy ; _      |] -> Encoding.UTF8
     | [| 0xffuy ; 0xfeuy ; _      ; _      |] -> Encoding.Unicode //UTF-16LE
     | [| 0xfeuy ; 0xffuy ; _      ; _      |] -> Encoding.BigEndianUnicode //UTF-16BE
     | [| 0uy    ; 0uy    ; 0xfeuy ; 0xffuy |] -> Encoding.UTF32
-    | _ -> Encoding.ASCII
+    // File.ReadAllLines reads a file without a BOM as UTF-8
+    | _ -> UTF8Encoding false :> Encoding
 
-/// [omit]
+/// <exclude/>
 let createRelativePath root (path:string) =
     let path = Path.GetFullPath path
     let basePath =
@@ -228,7 +226,9 @@ let createRelativePath root (path:string) =
         else Path.GetFullPath root
 
     let uri = Uri basePath
-    let relative = uri.MakeRelativeUri(Uri path).ToString().Replace("/", "\\").Replace("%20", " ")
+    // MakeRelativeUri percent-encodes reserved/special characters (spaces, #, %, &, etc.).
+    // Unescape the whole result so special characters in file/directory names round-trip correctly.
+    let relative = Uri.UnescapeDataString(uri.MakeRelativeUri(Uri path).ToString()).Replace("/", "\\")
     relative
 
 /// The path of the "Program Files" folder - might be x64 on x64 machine
@@ -250,67 +250,27 @@ let ProgramFilesX86 =
 /// The system root environment variable. Typically "C:\Windows"
 let SystemRoot = Environment.GetEnvironmentVariable "SystemRoot"
 
-let isMonoRuntime =
-    not (Object.ReferenceEquals(Type.GetType "Mono.Runtime", null))
-
 /// Determines if the current system is an Unix system
 let isUnix =
-#if NETSTANDARD1_6 || NETSTANDARD2_0
     System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
         System.Runtime.InteropServices.OSPlatform.Linux) ||
     System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
         System.Runtime.InteropServices.OSPlatform.OSX)
-#else
-    int Environment.OSVersion.Platform |> fun p -> (p = 4) || (p = 6) || (p = 128)
-#endif
 
 /// Determines if the current system is a MacOs system
 let isMacOS =
-#if NETSTANDARD1_6 || NETSTANDARD2_0
     System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
         System.Runtime.InteropServices.OSPlatform.OSX)
-#else
-    (Environment.OSVersion.Platform = PlatformID.MacOSX) ||
-        // osascript is the AppleScript interpreter on OS X
-        File.Exists "/usr/bin/osascript"
-#endif
 
 /// Determines if the current system is a Linux system
 let isLinux =
-#if NETSTANDARD1_6 || NETSTANDARD2_0
     System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
         System.Runtime.InteropServices.OSPlatform.Linux)
-#else
-    isUnix && not isMacOS
-#endif
 
 /// Determines if the current system is a Windows system
 let isWindows =
-#if NETSTANDARD1_6 || NETSTANDARD2_0
     System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
         System.Runtime.InteropServices.OSPlatform.Windows)
-#else
-    match Environment.OSVersion.Platform with
-    | PlatformID.Win32NT | PlatformID.Win32S | PlatformID.Win32Windows | PlatformID.WinCE -> true
-    | _ -> false
-#endif
-
-
-/// Determines if the current system is a mono system
-/// Todo: Detect mono on windows
-[<Obsolete("use either isMonoRuntime or isUnix, this flag is always false when compiled for NETSTANDARD")>]
-let isMono =
-#if NETSTANDARD1_6 || NETSTANDARD2_0
-    false
-#else
-    isUnix
-#endif
-
-let monoPath =
-    if isMacOS && File.Exists "/Library/Frameworks/Mono.framework/Commands/mono" then
-        "/Library/Frameworks/Mono.framework/Commands/mono"
-    else
-        "mono"
 
 let isMatchingOperatingSystem (operatingSystemFilter : string option) =
     let aliasesForOs =
@@ -327,16 +287,11 @@ let isMatchingOperatingSystem (operatingSystemFilter : string option) =
 let isMatchingPlatform (operatingSystemFilter : string option) =
     match operatingSystemFilter with
     | None -> true
-#if NETSTANDARD1_6 || NETSTANDARD2_0
     | Some filter when filter = "mono" -> isMacOS || isUnix
     | Some filter when filter = "windows" -> isWindows
-#else
-    | Some filter when filter = "mono" -> isMonoRuntime
-    | Some filter when filter = "windows" -> not isMonoRuntime
-#endif
     | _ -> isMatchingOperatingSystem operatingSystemFilter
 
-/// [omit]
+/// <exclude/>
 let inline normalizeXml (doc:XmlDocument) =
     use stringWriter = new StringWriter()
     let settings = XmlWriterSettings (Indent=true)
@@ -355,9 +310,9 @@ let saveNormalizedXml (fileName:string) (doc:XmlDocument) =
     try
         use fstream = File.Create(fileName)
         use xmlTextWriter = XmlWriter.Create(fstream, settings)
-        doc.WriteTo(xmlTextWriter) |> ok
+        doc.WriteTo(xmlTextWriter) |> Ok
     with _ ->
-        FileSaveError fileName |> fail
+        FileSaveError fileName |> Error
 
 let mutable autoAnswer = None
 let readAnswer() =
@@ -400,8 +355,36 @@ let inline normalizePath(path:string) =
       .Replace(dirSeparator + "." + dirSeparator, dirSeparator)
 
 let inline windowsPath (path:string) = path.Replace(Path.DirectorySeparatorChar, '\\')
-/// Gets all files with the given pattern
-let inline FindAllFiles(folder, pattern) = DirectoryInfo(folder).GetFiles(pattern, SearchOption.AllDirectories)
+
+/// Whether the file or directory is a symbolic link or a junction, unlike the other reparse points
+/// such as a OneDrive or deduplicated file, which have no LinkTarget; a reparse point whose target
+/// cannot be read, e.g. when its access is denied, is taken for a link
+let isLink (fileSystemInfo: FileSystemInfo) =
+    fileSystemInfo.Exists
+    && fileSystemInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)
+    && (try not (isNull fileSystemInfo.LinkTarget) with _ -> true)
+
+/// Whether the name of the directory starts with a dot (e.g. .git, .vs, .localhistory, .devenv): it is not
+/// expected to contain relevant files and can be large or contain unrelated backup/history data (see issue #3250)
+let isDotDirectory (directory: DirectoryInfo) =
+    directory.Name.StartsWith '.'
+
+/// Whether FindAllFiles and SearchAllProjectRelatedFiles do not descend into the directory: it is a dot directory,
+/// or a link, which may lead out of the folder, or back into it on a cycle.
+/// SearchAllProjectRelatedFiles skips other directories too, such as packages and node_modules
+let isSkippedSearchDirectory (directory: DirectoryInfo) =
+    isDotDirectory directory || isLink directory
+
+/// Gets all files with the given pattern, skipping the directories for which isSkippedSearchDirectory holds
+let FindAllFiles(folder, pattern) : FileInfo [] =
+    let rec allFiles (dir: DirectoryInfo) =
+        seq {
+            yield! dir.GetFiles(pattern, SearchOption.TopDirectoryOnly)
+            for subDir in dir.GetDirectories() do
+                if not (isSkippedSearchDirectory subDir) then
+                    yield! allFiles subDir
+        }
+    allFiles (DirectoryInfo(folder)) |> Seq.toArray
 
 type ResolvedPackagesFolder =
     /// No "packages" folder for the current package
@@ -541,7 +524,10 @@ let RunInLockedAccessMode(lockedFolder,lockedAction: unit -> bool) =
 
         releaseLock 5
         if runDotNetRestore then
-            let slnFiles = rootFolder.GetFiles("*.sln", SearchOption.TopDirectoryOnly)
+            let slnFiles =
+                [| yield! rootFolder.GetFiles("*.sln", SearchOption.TopDirectoryOnly)
+                   yield! rootFolder.GetFiles("*.slnx", SearchOption.TopDirectoryOnly) |]
+                |> Array.distinctBy (fun f -> f.FullName)
             if Array.isEmpty slnFiles then
                 let projFiles = rootFolder.GetFiles("*.*proj", SearchOption.TopDirectoryOnly)
 
@@ -619,7 +605,7 @@ module String =
     let inline trim (text:string) = text.Trim()
     let inline trimChars (chs: char[]) (text:string) = text.Trim chs
     let inline trimStart (pre: char[]) (text:string) = text.TrimStart pre
-    let inline split sep (text:string) = text.Split sep
+    let inline split (sep: char[]) (text:string) = text.Split sep
 
 // MonadPlus - "or else"
 let inline (++) x y =
@@ -636,10 +622,10 @@ let parseKeyValuePairs (s:string) : Dictionary<string,string> =
                 let x = key,value
                 l.Add x |> ignore
 
-        let quoted = ref false
+        let mutable quoted = false
         let lastKey = Text.StringBuilder(50)
         let lastValue = Text.StringBuilder(50)
-        let isKey = ref true
+        let mutable isKey = true
         for pos in 0..s.Length - 1 do
             let x = s.[pos]
             let restHasKey() =
@@ -652,18 +638,18 @@ let parseKeyValuePairs (s:string) : Dictionary<string,string> =
                     s.Contains(":")
 
             if x = '"' then
-                quoted := not !quoted
-            elif x = ',' && not !quoted && restHasKey() then
+                quoted <- not quoted
+            elif x = ',' && not quoted && restHasKey() then
                 add (lastKey.ToString()) (lastValue.ToString())
                 lastKey.Clear() |> ignore
                 lastValue.Clear() |> ignore
-                isKey := true
-            elif x = ':' && not !quoted then
-                if not !isKey then
+                isKey <- true
+            elif x = ':' && not quoted then
+                if not isKey then
                     failwithf "invalid delimiter at position %d" pos
-                isKey := false
+                isKey <- false
             else
-                if !isKey then
+                if isKey then
                     lastKey.Append(x) |> ignore
                 else
                     lastValue.Append(x) |> ignore
@@ -681,18 +667,18 @@ let parseKeyValuePairs (s:string) : Dictionary<string,string> =
 let saveFile (fileName : string) (contents : string) =
     verbosefn "Saving file %s" fileName
     try
-        File.WriteAllText (fileName, contents) |> ok
+        File.WriteAllText (fileName, contents) |> Ok
     with _ ->
-        FileSaveError fileName |> fail
+        FileSaveError fileName |> Error
 
 let removeFile (fileName : string) =
     if File.Exists fileName then
         tracefn "Removing file %s" fileName
         try
-            File.Delete fileName |> ok
+            File.Delete fileName |> Ok
         with _ ->
-            FileDeleteError fileName |> fail
-    else ok ()
+            FileDeleteError fileName |> Error
+    else Ok ()
 
 let normalizeLineEndings (text : string) =
     text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", Environment.NewLine)
@@ -731,14 +717,9 @@ let fixDatesInArchive fileName =
     with
     | exn -> traceWarnfn "Could not fix timestamps in %s. Error: %s" fileName exn.Message
 
-let fixArchive fileName =
-    if isMonoRuntime then
-        fixDatesInArchive fileName
-
 let extractZipToDirectory (zipFileName:string) (directoryName:string) =
     Directory.CreateDirectory directoryName |> ignore
     try
-        fixArchive zipFileName
         ZipFile.ExtractToDirectory(zipFileName, directoryName)
     with
     | exn ->
@@ -879,10 +860,10 @@ module ObservableExtensions =
 
 type StringBuilder with
 
-    member self.AddLine text =
+    member self.AddLine (text: string) =
         self.AppendLine text |> ignore
 
-    member self.AppendLinef text = Printf.kprintf self.AppendLine text
+    member self.AppendLinef text = Printf.kprintf (fun (line: string) -> self.AppendLine line) text
 
 [<RequireQualifiedAccess>]
 module Seq =
@@ -939,3 +920,9 @@ module Task =
 
     let Map<'TIn,'TOut> (mapper : 'TIn -> 'TOut) (t:Task<'TIn>) : Task<'TOut> =
         t.ContinueWith (fun (t:Task<'TIn>) -> mapper(t.Result))
+
+let internal returnOrFail (result: Result<_, DomainMessage>) =
+    Result.defaultWith (string >> failwith) result
+
+let internal returnOrFailMany result =
+    Result.defaultWith (List.map string >> String.concat (Environment.NewLine + "\t") >> failwith) result

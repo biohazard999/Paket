@@ -8,7 +8,7 @@ open Paket.Logging
 open Paket.PackageResolver
 open Paket.PackageSources
 open System
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 open System.Reflection
 open Requirements
 
@@ -174,19 +174,30 @@ let findAllReferencesFiles root =
         match p.FindReferencesFile() with
         | Some fileName ->
             try
-                Some(ok (p, ReferencesFile.FromFile fileName))
+                Some(Ok (p, ReferencesFile.FromFile fileName))
             with e ->
-                Some(fail (ReferencesFileParseError (FileInfo fileName, e)))
+                Some(Error (ReferencesFileParseError (FileInfo fileName, e)))
         | None ->
             None
 
     ProjectFile.FindAllProjects root
     |> Array.choose findRefFile
-    |> collect
+    |> Array.toList
+    |> List.sequenceResultA
 
-let copiedElements = ref false
+let mutable private copiedElements = false
 
 type private MyAssemblyFinder () = class end
+
+/// Gives the content the line endings of the file it replaces, to keep the ones of its checkout
+let private withLineEndingsOf (oldContent:string) (newContent:string) =
+    let lineEnding =
+        if oldContent.Contains "\r\n" then Some "\r\n"
+        elif oldContent.Contains "\n" then Some "\n"
+        else None
+    match lineEnding with
+    | Some lineEnding -> newContent.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", lineEnding)
+    | None -> newContent
 
 let private saveToFile newContent (targetFile:FileInfo) =
     let rec loop trials =
@@ -201,13 +212,14 @@ let private saveToFile newContent (targetFile:FileInfo) =
                     ""
 
             let written =
-                if newContent <> oldContent then
+                // a checkout can change the line endings of a file that Paket wrote, like Paket.Restore.targets
+                if normalizeLineEndings newContent <> normalizeLineEndings oldContent then
                     if verbose then
                         tracefn " - %s created" targetFile.FullName
 
                     if targetFile.Exists then
                         File.SetAttributes(targetFile.FullName,IO.FileAttributes.Normal)
-                    File.WriteAllText(targetFile.FullName,newContent)
+                    File.WriteAllText(targetFile.FullName,withLineEndingsOf oldContent newContent)
                     true
                 else
                     if verbose then
@@ -244,16 +256,29 @@ let extractRestoreTargets root =
     let path = Path.Combine(root,".paket","Paket.Restore.targets")
     if Environment.GetEnvironmentVariable "PAKET_SKIP_RESTORE_TARGETS" <> "true" then
         // allow to be more clever than paket
-        if !copiedElements then path
+        if copiedElements then path
         else
             let fileWritten, path = extractElement root "Paket.Restore.targets"
-            copiedElements := true
+            copiedElements <- true
             if fileWritten then
                 verbosefn "Extracted Paket.Restore.targets to: %s (Can be disabled with PAKET_SKIP_RESTORE_TARGETS=true)" path
             path
     else
         verbosefn "Skipping extraction of Paket.Restore.targets - if it was enabled, it would have been extracted to: %s (Can be re-enabled with PAKET_SKIP_RESTORE_TARGETS=false or deleting the environment variable to revert to default behavior)" path
         path
+
+/// Extracts the paket.targets that `paket auto-restore on` imports into the projects without the SDK
+let extractPaketTargets root =
+    extractElement root Constants.TargetsFileName |> snd
+
+/// Rewrites the paket.targets of `paket auto-restore on`, where it is turned on, so that it follows the running Paket
+let refreshPaketTargets root =
+    if Environment.GetEnvironmentVariable "PAKET_SKIP_RESTORE_TARGETS" <> "true"
+       && File.Exists(Path.Combine(root, ".paket", Constants.TargetsFileName)) then
+        // only written when its content differs
+        let fileWritten, path = extractElement root Constants.TargetsFileName
+        if fileWritten then
+            verbosefn $"Extracted %s{Constants.TargetsFileName} to: %s{path} (Can be disabled with PAKET_SKIP_RESTORE_TARGETS=true)"
 
 let CreateInstallModel(alternativeProjectRoot, root, groupName, sources, caches, force, package) =
     async {
@@ -698,6 +723,17 @@ let private readRestoreCache (lockFileName:FileInfo) =
     let restoreCacheFile = Path.Combine(root, Constants.PaketRestoreHashFilePath)
     tryReadRestoreCache restoreCacheFile
 
+/// Returns true if any group in the lock file requests load script generation but the
+/// ".paket/load" folder is missing (e.g. it was deleted by the user). In that case a
+/// restore hash cache hit must not short-circuit the restore, otherwise the load scripts
+/// would never be regenerated (see https://github.com/fsprojects/Paket/issues/3238).
+let private loadScriptsMissing (root:string) (groups:Map<GroupName,LockFileGroup>) =
+    let anyGroupWantsLoadScripts =
+        groups
+        |> Seq.exists (fun kvp -> kvp.Value.Options.Settings.GenerateLoadScripts = Some true)
+    anyGroupWantsLoadScripts &&
+        not (Directory.Exists(Path.Combine(root, Constants.PaketFolderName, "load")))
+
 let internal writeGitignore restoreCacheFile =
     let folder = FileInfo(restoreCacheFile).Directory
     let rec isGitManaged (folder:DirectoryInfo) =
@@ -732,9 +768,7 @@ let Restore(dependenciesFileName,projectFile:RestoreProjectOptions,force,group,i
         if not localFileName.Exists then
             lockFile,lazy LocalFile.empty,false
         else
-            let localFile =
-                lazy (LocalFile.readFile localFileName.FullName
-                      |> returnOrFail)
+            let localFile = lazy (LocalFile.readFile localFileName.FullName |> returnOrFailMany)
             lazy LocalFile.overrideLockFile localFile.Value lockFile.Value,localFile,true
 
     // Shortcut if we already restored before
@@ -742,14 +776,33 @@ let Restore(dependenciesFileName,projectFile:RestoreProjectOptions,force,group,i
     // fixup project specific changes (like an additional target framework or a changed references file)
 
     // Check if caching makes sense (even if we only can cache parts of it)
-    let canCacheRestore = 
-        not (hasLocalFile || force) && 
+    // (a forced one extracts all the packages again, and never exits early)
+    let canCacheRestore =
+        not hasLocalFile &&
             targetFrameworks = None && 
             (projectFile = AllProjects || projectFile = NoProjects) && 
             group = None
 
+    // Not for the restore of one project, which paket.targets runs during a build: an older
+    // paket.targets that runs this Paket already works, and one that runs the bootstrapper fails
+    // before, so rewriting the imported file there would only race with the other projects of a /m build.
+    // The full restore that Paket.Restore.targets runs during the build of a solution that mixes both
+    // kinds of projects can still rewrite it, as it does Paket.Restore.targets: only when it differs,
+    // that is once after Paket changes.
     if not skipRestoreTargetsExtraction && (projectFile = AllProjects || projectFile = NoProjects) then
+        refreshPaketTargets root
         extractRestoreTargets root |> ignore
+
+    // The cache doesn't know that the packages folder was deleted, which only the packages with
+    // "storage: none" don't use
+    let packagesFolderMissing () =
+        not (Directory.Exists(Path.Combine(root, Constants.DefaultPackagesFolderName)))
+        && lockFile.Value.GetGroupedResolution()
+           |> Map.exists (fun _ resolved ->
+               match defaultArg resolved.Settings.StorageConfig PackagesFolderGroupConfig.Default with
+               | PackagesFolderGroupConfig.DefaultPackagesFolder
+               | PackagesFolderGroupConfig.SymbolicLink -> true
+               | _ -> false)
 
     let readCache () =
         if not canCacheRestore then
@@ -762,7 +815,30 @@ let Restore(dependenciesFileName,projectFile:RestoreProjectOptions,force,group,i
                   ProjectsRestoredHash = if projectFile = AllProjects then lockFileHash else cache.ProjectsRestoredHash }
             let isPackagesDownloadUpToDate = cache.IsPackagesDownloadUpToDate lockFileHash
             let isProjectRestoreUpToDate = cache.IsProjectRestoreUpToDate lockFileHash
-            Some updatedCache, cache, lockFileHash, (isPackagesDownloadUpToDate && isProjectRestoreUpToDate) || (projectFile = NoProjects && isPackagesDownloadUpToDate)
+            let isUpToDate = (isPackagesDownloadUpToDate && isProjectRestoreUpToDate) || (projectFile = NoProjects && isPackagesDownloadUpToDate)
+            // Even if the hash-based cache says we're up to date, don't skip the restore if the
+            // ".paket/load" folder is missing but is required by a group's `generate_load_scripts`
+            // setting - otherwise deleting that folder and re-running restore would be a silent no-op.
+            let canEarlyExit = isUpToDate && not force && not (loadScriptsMissing root lockFile.Value.Groups) && not (packagesFolderMissing ())
+            Some updatedCache, cache, lockFileHash, canEarlyExit
+
+    // A restore can extract the packages of another paket.lock, the ones that paket.local overrides,
+    // or only some packages into a deleted packages folder, empty the folders of the packages with
+    // --force, and then fail before it writes the cache, or never write it, like the restore of one
+    // project that paket.targets runs during a build. Mark the cache stale before, so that neither the
+    // next restore nor the targets skip while the packages folder can hold other packages: all of it,
+    // so that the build of SDK projects runs a full restore too, but only the downloaded packages with
+    // paket.local, for which no restore writes the cache, or the SDK projects would restore on every
+    // build. Rewritten rather than deleted, as the targets of other projects of a parallel build can be
+    // reading it.
+    let markRestoreCacheStale () =
+        let cache = readRestoreCache lockFileName
+        let staleCache =
+            if hasLocalFile then { cache with PackagesDownloadedHash = Hash "" }
+            elif not force && cache.IsPackagesDownloadUpToDate (getLockFileHash lockFileName.FullName) && not (packagesFolderMissing ()) then cache
+            else RestoreCache.Empty
+        if staleCache <> cache then
+            writeRestoreCache (Path.Combine(root, Constants.PaketRestoreHashFilePath)) staleCache
 
     let _,_,_, canEarlyExit = readCache()
     
@@ -900,7 +976,9 @@ let Restore(dependenciesFileName,projectFile:RestoreProjectOptions,force,group,i
                     if verbose then
                         verbosefn "Checking if restore hash is up-to-date"
 
-                    if not (cache.IsPackagesDownloadUpToDate lockFileHash) then
+                    // always taken by the restores that can't write the cache, which read it as empty
+                    if force || not (cache.IsPackagesDownloadUpToDate lockFileHash) || packagesFolderMissing () then
+                        markRestoreCacheStale ()
                         tracefn "Starting %srestore process." (if canCacheRestore then "full " else "")
                         for task in tasks do
                             task
@@ -913,6 +991,16 @@ let Restore(dependenciesFileName,projectFile:RestoreProjectOptions,force,group,i
                         CreateScriptsForGroups lockFile.Value groups
                     else
                         tracefn "Finished restoring projects."
+
+                        // Packages were already up to date, but if the ".paket/load" folder is
+                        // missing (e.g. a user deleted it) we still need to (re)generate the load
+                        // scripts, otherwise they would never come back until the lock file changes.
+                        // See https://github.com/fsprojects/Paket/issues/3238.
+                        if loadScriptsMissing root groups then
+                            if verbose then
+                                verbosefn "Creating script files for all groups (missing load scripts)"
+
+                            CreateScriptsForGroups lockFile.Value groups
 
                     match updatedCache with
                     | Some updatedCache ->

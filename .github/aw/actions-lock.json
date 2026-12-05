@@ -1,0 +1,14 @@
+{
+  "entries": {
+    "actions/setup-dotnet@v6.1.0": {
+      "repo": "actions/setup-dotnet",
+      "version": "v6.1.0",
+      "sha": "0f4a354dd5547a28c70b7853dbd95d5b67886e73"
+    },
+    "github/gh-aw-actions/setup@v1.2.2": {
+      "repo": "github/gh-aw-actions/setup",
+      "version": "v1.2.2",
+      "sha": "53d0749e19424a918acd82b4d140264ce48f2f14"
+    }
+  }
+}

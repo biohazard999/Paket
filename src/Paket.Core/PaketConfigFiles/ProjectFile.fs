@@ -539,11 +539,11 @@ module ProjectFile =
 
     let getFrameworkAssemblies (project:ProjectFile) = [
         for node in project.Document |> getDescendants "Reference" do
-            let hasHintPath = ref false
+            let mutable hasHintPath = false
             for child in node.ChildNodes do
                 if child.Name = "HintPath" then
-                    hasHintPath := true
-            if not !hasHintPath then
+                    hasHintPath <- true
+            if not hasHintPath then
                 yield node.Attributes.["Include"].InnerText.Split(',').[0]
     ]
 
@@ -842,25 +842,25 @@ module ProjectFile =
                             |> Seq.sortBy (fun r -> r.Path)
                             |> Seq.toList
 
-                        let assemblyTargets = ref libFolder.Targets
+                        let mutable assemblyTargets = libFolder.Targets
                         let duplicates = HashSet<_>()
                         for frameworkAssembly in frameworkReferences do
                             for t in libFolder.Targets do
                                 if not (usedFrameworkLibs.Add(t,frameworkAssembly.Name)) then
-                                    assemblyTargets := Set.remove t !assemblyTargets // List.filter ((<>) t) !assemblyTargets
+                                    assemblyTargets <- Set.remove t assemblyTargets // List.filter ((<>) t) assemblyTargets
                                     duplicates.Add frameworkAssembly.Name |> ignore
 
-                        if !assemblyTargets = libFolder.Targets then
+                        if assemblyTargets = libFolder.Targets then
                             [condition,createItemGroup libFolder.Targets frameworkReferences libraries,false]
                         else
                             let specialFrameworkAssemblies, rest =
                                 frameworkReferences
                                 |> List.partition (fun fr -> duplicates.Contains fr.Name)
 
-                            match PlatformMatching.getCondition referenceCondition !assemblyTargets with
+                            match PlatformMatching.getCondition referenceCondition assemblyTargets with
                             | "" -> [condition,createItemGroup libFolder.Targets rest libraries,false]
                             | lowerCondition ->
-                                [lowerCondition,createItemGroup !assemblyTargets specialFrameworkAssemblies [],true
+                                [lowerCondition,createItemGroup assemblyTargets specialFrameworkAssemblies [],true
                                  condition,createItemGroup libFolder.Targets rest libraries,false]
                         )
 
@@ -884,8 +884,8 @@ module ProjectFile =
                 let chooseNode = createNode "Choose" project
                 let chooseNode2 = createNode "Choose" project
 
-                let containsReferences = ref false
-                let containsReferences2 = ref false
+                let mutable containsReferences = false
+                let mutable containsReferences2 = false
 
                 let nodes =
                     conditions
@@ -902,9 +902,9 @@ module ProjectFile =
                         if not itemGroup.IsEmpty then
                             whenNode.AppendChild itemGroup |> ignore
                             if ownNode then
-                                containsReferences2 := true
+                                containsReferences2 <- true
                             else
-                                containsReferences := true
+                                containsReferences <- true
                         whenNode,ownNode)
 
                 for node,ownNode in nodes do
@@ -913,7 +913,7 @@ module ProjectFile =
                     else
                         chooseNode.AppendChild node |> ignore
 
-                match !containsReferences,!containsReferences2 with
+                match containsReferences,containsReferences2 with
                 | true,true -> [chooseNode2; chooseNode]
                 | true,false -> [chooseNode]
                 | false,true -> [chooseNode2]
@@ -928,7 +928,7 @@ module ProjectFile =
             |  _ ->
                 let propertyChooseNode = createNode "Choose" project
 
-                let containsProperties = ref false
+                let mutable containsProperties = false
                 let nodes =
                     frameworkSpecificTargetsFileConditions
                     |> List.map (fun (condition,(propertyNames,propertyGroup)) ->
@@ -938,13 +938,13 @@ module ProjectFile =
                             |> addAttribute "Condition" finalCondition
                         if not (Set.isEmpty propertyNames) then
                             whenNode.AppendChild(propertyGroup) |> ignore
-                            containsProperties := true
+                            containsProperties <- true
                         whenNode)
                 for node in nodes do
                     propertyChooseNode.AppendChild node |> ignore
 
                 (frameworkSpecificTargetsFileConditions |> List.map (fun (_,(propertyNames,_)) -> propertyNames)),
-                (if !containsProperties then propertyChooseNode else createNode "Choose" project)
+                (if containsProperties then propertyChooseNode else createNode "Choose" project)
 
 
         let frameworkSpecificPropsNodes =
@@ -1061,13 +1061,15 @@ module ProjectFile =
     let getTargetFrameworkVersion (project:ProjectFile) = getProperty "TargetFrameworkVersion" project
     let getTargetFramework (project:ProjectFile) = getProperty "TargetFramework" project
     let getTargetFrameworks (project:ProjectFile) = getProperty "TargetFrameworks" project
-    let getTargetFrameworksParsed (project:ProjectFile) =
-        getTargetFrameworks project
-        |> Option.map (fun x -> x.Split([|';'|],StringSplitOptions.RemoveEmptyEntries))
-        |> Option.toArray
-        |> Array.concat
-        |> Array.map (fun x -> x.Trim())
-        |> Array.toList
+
+    /// The frameworks of a TargetFrameworks property, without the blank entries that a property
+    /// defined outside of the project file leaves
+    let private parseTargetFrameworks (frameworks:string option) =
+        frameworks
+        |> Option.map (fun x -> x.Split(';', StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries) |> List.ofArray)
+        |> Option.defaultValue []
+
+    let getTargetFrameworksParsed (project:ProjectFile) = getTargetFrameworks project |> parseTargetFrameworks
 
     let getToolsVersion (project:ProjectFile) =
         let adjustIfWeHaveSDK v =
@@ -1099,27 +1101,35 @@ module ProjectFile =
             | true,  version -> adjustIfWeHaveSDK version
             | _         -> adjustIfWeHaveSDK 4.0
 
-    let getTargetProfiles (project:ProjectFile) =
+    /// The target profile of a framework that the project file declares, or None when Paket doesn't
+    /// recognize it.
+    let private tryParseDeclaredTargetProfile (framework:string) =
+        // a property defined outside of the project file, as in $(DefaultTargetFramework), expands
+        // to an empty string, which internalExtract would take for .NET Framework 1.0
+        if String.IsNullOrWhiteSpace framework then None
+        else
+            match FrameworkDetection.internalExtract framework with
+            | None | Some (Unsupported _) -> None
+            | Some framework -> Some (TargetProfile.SinglePlatform framework)
+
+    /// The target profiles that the project file declares, read from the properties that property
+    /// gives, with the frameworks of an SDK project that sdkFrameworks takes from them.
+    let private getDeclaredTargetProfilesOf (property:string -> string option) (sdkFrameworks:unit -> string list) (project:ProjectFile) =
         let fallback () =
             let prefix() =
-                match getTargetFrameworkIdentifier project with
+                match property "TargetFrameworkIdentifier" with
                 | None -> "net"
                 | Some x -> x
 
             let frameworks =
-                match getTargetFrameworkVersion project with
-                | None ->
-                    let xs = getTargetFrameworksParsed project
-                    (getTargetFramework project |> Option.toList) @ xs
-
+                match property "TargetFrameworkVersion" with
+                | None -> sdkFrameworks ()
                 | Some x -> [prefix() + (x.Replace("v",""))]
 
-            match frameworks |> List.choose (fun s -> FrameworkDetection.internalExtract s |> Option.map TargetProfile.SinglePlatform) |> List.filter (fun x -> match x with TargetProfile.SinglePlatform(Unsupported _) -> false | _ -> true)  with
-            | [] -> [TargetProfile.SinglePlatform (DotNetFramework FrameworkVersion.V4)]
-            | xs -> xs
+            frameworks |> List.choose tryParseDeclaredTargetProfile
 
 
-        match getTargetFrameworkProfile project with
+        match property "TargetFrameworkProfile" with
         | Some profile when profile = "Unity Web v3.5" ->
             [TargetProfile.SinglePlatform (DotNetUnity DotNetUnityVersion.V3_5_Web)]
         | Some profile when profile = "Unity Micro v3.5" ->
@@ -1136,6 +1146,49 @@ module ProjectFile =
                 fallback()
         | _ -> fallback()
 
+    /// The target profiles that the project file declares itself. Paket doesn't read the files that
+    /// it imports, so this is empty when the framework comes from one of them, as from
+    /// Directory.Build.props, or when the file declares no framework that Paket recognizes.
+    let getDeclaredTargetProfiles (project:ProjectFile) =
+        getDeclaredTargetProfilesOf
+            (fun propertyName -> getProperty propertyName project)
+            (fun () -> (getTargetFramework project |> Option.toList) @ getTargetFrameworksParsed project)
+            project
+
+    /// The target profiles of the project: the ones that the project file declares, or net40 when
+    /// it declares none (see getDeclaredTargetProfiles).
+    let getTargetProfiles (project:ProjectFile) =
+        match getDeclaredTargetProfiles project with
+        | [] -> [TargetProfile.SinglePlatform (DotNetFramework FrameworkVersion.V4)]
+        | profiles -> profiles
+
+    /// The frameworks that a build of an SDK project compiles, from the properties that property
+    /// gives: the SDK compiles only TargetFramework when it is set, even next to TargetFrameworks,
+    /// and an empty TargetFramework, as to clear the one of Directory.Build.props, leaves the
+    /// frameworks to TargetFrameworks.
+    let private getBuildFrameworks (property:string -> string option) =
+        match property "TargetFramework" with
+        | Some x when not (String.IsNullOrWhiteSpace x) -> [x]
+        | _ -> property "TargetFrameworks" |> parseTargetFrameworks
+
+    /// A property of the project file for a build in the given configuration and platform: the
+    /// project file can set it under a condition on them, as '$(Configuration)' == 'Release'. An
+    /// empty platform stays empty, while the SDK sets AnyCPU before it reads the project file: a
+    /// condition on '$(Platform)' == 'AnyCPU' doesn't hold then.
+    let private getBuildProperty buildConfiguration buildPlatform (project:ProjectFile) propertyName =
+        let buildProperties = Map.ofList [ "Configuration", buildConfiguration; "Platform", buildPlatform ]
+        getPropertyWithDefaults propertyName buildProperties project
+
+    /// The target profiles that a build of the project compiles in the given configuration and
+    /// platform: the ones that the project file declares for them, without the frameworks of
+    /// TargetFrameworks when TargetFramework is set (see getBuildFrameworks), or net40 when it
+    /// declares none, as getTargetProfiles.
+    let getBuildTargetProfiles buildConfiguration buildPlatform (project:ProjectFile) =
+        let property = getBuildProperty buildConfiguration buildPlatform project
+        match getDeclaredTargetProfilesOf property (fun () -> getBuildFrameworks property) project with
+        | [] -> [TargetProfile.SinglePlatform (DotNetFramework FrameworkVersion.V4)]
+        | profiles -> profiles
+
     let updateReferences
             (completeModel: Map<GroupName*PackageName,_*InstallModel>)
             (directPackages : Map<GroupName*PackageName,_*InstallSettings>)
@@ -1146,45 +1199,63 @@ module ProjectFile =
         let findInsertSpot() =
             // nuget inserts properties directly at the top, and targets directly at the end.
             // our inserts depend on $(TargetFrameworkVersion), which may be set either from another import, or directly in the project file.
+
+            // perf analysis shows this function is called many times and allocates several GB of memory in large projects.
+            // this function is intentionally written imperatively to reduce memory allocs.
             let mutable iProp = 0
-            while iProp < project.ProjectNode.ChildNodes.Count && String.startsWithIgnoreCase  "<import" (project.ProjectNode.ChildNodes.[iProp].OuterXml.ToString()) do
-                iProp <- iProp + 1
+            while iProp < project.ProjectNode.ChildNodes.Count
+                    && project.ProjectNode.ChildNodes[iProp].Name.Equals("Import", StringComparison.OrdinalIgnoreCase) do
+                    iProp <- iProp + 1
 
             let mutable iTarget = iProp
-            while iTarget < project.ProjectNode.ChildNodes.Count &&
-                (String.startsWithIgnoreCase  "<PropertyGroup" (project.ProjectNode.ChildNodes.[iTarget].OuterXml.ToString()) ||
-                 (String.startsWithIgnoreCase  "<import" (project.ProjectNode.ChildNodes.[iTarget].OuterXml.ToString()) &&
-                  not (String.containsIgnoreCase "label" (project.ProjectNode.ChildNodes.[iTarget].OuterXml.ToString()) &&
-                       String.containsIgnoreCase "paket" (project.ProjectNode.ChildNodes.[iTarget].OuterXml.ToString())))) do
-                iTarget <- iTarget + 1
+            let mutable continueLooping = iTarget < project.ProjectNode.ChildNodes.Count
+            while continueLooping do
+                if project.ProjectNode.ChildNodes[iTarget].Name.Equals("PropertyGroup", StringComparison.OrdinalIgnoreCase)
+                then
+                    iTarget <- iTarget + 1
+                    continueLooping <- iTarget < project.ProjectNode.ChildNodes.Count
+                elif project.ProjectNode.ChildNodes[iTarget].Name.Equals("Import", StringComparison.OrdinalIgnoreCase)
+                then
+                    let node = project.ProjectNode.ChildNodes.[iTarget].OuterXml.ToString()
+                    if not (String.containsIgnoreCase "label" node &&
+                            String.containsIgnoreCase "paket" node)
+                    then
+                        iTarget <- iTarget + 1
+                        continueLooping <- iTarget < project.ProjectNode.ChildNodes.Count
+                    else
+                        continueLooping <- false
+                else
+                    continueLooping <- false
+
 
             let mutable l = iTarget
             while l < project.ProjectNode.ChildNodes.Count do
-                let node = project.ProjectNode.ChildNodes.[l].OuterXml.ToString()
-                if String.startsWithIgnoreCase  "<import" node &&
-                   (String.containsIgnoreCase "microsoft.csharp.targets" node ||
-                     String.containsIgnoreCase "microsoft.fsharp.targets" node ||
-                     //List of xamarin csharp targets generated with following bash command inside $(MSBuildExtensionsPath)\Xamarin
-                     //find . -name "*.CSharp.targets" | sed 's#.*/##'   | tr '[:upper:]' '[:lower:]' | xargs printf '                     String.containsIgnoreCase "%s" node ||\n'
-                     String.containsIgnoreCase "xamarin.android.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.android.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.ios.appextension.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.ios.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.ios.objcbinding.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.ios.watchapp.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.monotouch.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.mac.appextension.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.mac.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.mac.objcbinding.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.tvos.appextension.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.tvos.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.tvos.objcbinding.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.watchos.app.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.watchos.appextension.csharp.targets" node ||
-                     String.containsIgnoreCase "xamarin.watchos.csharp.targets" node ||
-                     String.containsIgnoreCase "fsharptargetspath" node)
+                if project.ProjectNode.ChildNodes.[l].Name.Equals("Import", StringComparison.OrdinalIgnoreCase)
                 then
-                    iTarget <- l + 1
+                    let node = project.ProjectNode.ChildNodes.[l].OuterXml.ToString()
+                    if (String.containsIgnoreCase "microsoft.csharp.targets" node ||
+                        String.containsIgnoreCase "microsoft.fsharp.targets" node ||
+                        //List of xamarin csharp targets generated with following bash command inside $(MSBuildExtensionsPath)\Xamarin
+                        //find . -name "*.CSharp.targets" | sed 's#.*/##'   | tr '[:upper:]' '[:lower:]' | xargs printf '                     String.containsIgnoreCase "%s" node ||\n'
+                        String.containsIgnoreCase "xamarin.android.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.android.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.ios.appextension.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.ios.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.ios.objcbinding.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.ios.watchapp.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.monotouch.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.mac.appextension.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.mac.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.mac.objcbinding.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.tvos.appextension.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.tvos.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.tvos.objcbinding.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.watchos.app.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.watchos.appextension.csharp.targets" node ||
+                        String.containsIgnoreCase "xamarin.watchos.csharp.targets" node ||
+                        String.containsIgnoreCase "fsharptargetspath" node)
+                    then
+                        iTarget <- l + 1
                 l <- l + 1
             iProp,iTarget
 
@@ -1246,19 +1317,19 @@ module ProjectFile =
 
         for ctx in contexts do
             for chooseNode in ctx.ChooseNodes do
-                let i = ref (project.ProjectNode.ChildNodes.Count-1)
+                let mutable i = project.ProjectNode.ChildNodes.Count-1
                 while
-                  !i >= 0 &&
-                    (String.startsWithIgnoreCase "<import" (project.ProjectNode.ChildNodes.[!i].OuterXml.ToString())  &&
-                     String.containsIgnoreCase "label" (project.ProjectNode.ChildNodes.[!i].OuterXml.ToString())  &&
-                     String.containsIgnoreCase "paket" (project.ProjectNode.ChildNodes.[!i].OuterXml.ToString()) )  do
-                    decr i
+                  i >= 0 &&
+                    (String.startsWithIgnoreCase "<import" (project.ProjectNode.ChildNodes.[i].OuterXml.ToString())  &&
+                     String.containsIgnoreCase "label" (project.ProjectNode.ChildNodes.[i].OuterXml.ToString())  &&
+                     String.containsIgnoreCase "paket" (project.ProjectNode.ChildNodes.[i].OuterXml.ToString()) )  do
+                    i <- i - 1
 
-                if !i <= 0 then
+                if i <= 0 then
                     if chooseNode.ChildNodes.Count > 0 then
                         project.ProjectNode.AppendChild chooseNode |> ignore
                 else
-                    let node = project.ProjectNode.ChildNodes.[!i]
+                    let node = project.ProjectNode.ChildNodes.[i]
                     if chooseNode.ChildNodes.Count > 0 then
                         project.ProjectNode.InsertAfter(chooseNode,node) |> ignore
 
@@ -1605,23 +1676,27 @@ module ProjectFile =
 
     let getOutputDirectory buildConfiguration buildPlatform (targetProfile : TargetProfile option) (project:ProjectFile) =
         let targetFramework =
-            match targetProfile with
-            | Some targetProfile ->
-                let targetProfile = targetProfile.ToString()
-                match getTargetFramework project with
-                | Some x -> if x = targetProfile then x else ""
-                | None ->
-                    let parsedTargetFrameworks = getTargetFrameworksParsed project
-                    match List.tryFind ((=) targetProfile) parsedTargetFrameworks with
-                    | Some x -> x
-                    | None -> ""
-            | None ->
-                match getTargetFramework project with
-                | Some x -> x
-                | None ->
-                    match getTargetFrameworksParsed project with
-                    | fwk :: _ -> fwk
-                    | [] -> ""
+            let frameworks = getBuildFrameworks (getBuildProperty buildConfiguration buildPlatform project)
+            let framework =
+                match targetProfile with
+                | Some targetProfile ->
+                    // the SDK names the folder after the framework that the project writes, which can
+                    // differ from the name of the target profile: net8.0-windows is net8.0-windows7.0
+                    let isTargetProfile framework =
+                        match targetProfile with
+                        // a portable profile comes from TargetFrameworkProfile: the platforms of the
+                        // framework can come in any order and case, as portable-net45+win8+wpa81+wp8
+                        // for portable-net45+win8+wp8+wpa81
+                        | TargetProfile.PortableProfile _ ->
+                            PlatformMatching.extractPlatforms false framework
+                            |> Option.bind (fun platforms -> platforms.ToTargetProfile false) = Some targetProfile
+                        | TargetProfile.SinglePlatform _ -> tryParseDeclaredTargetProfile framework = Some targetProfile
+                    List.tryFind isTargetProfile frameworks
+                | None -> List.tryHead frameworks
+            defaultArg framework ""
+        // the SDK appends $(TargetFramework.ToLowerInvariant()) to the output path: NET472 builds to
+        // bin/Debug/net472, while $(TargetFramework) keeps the case of the project
+        let frameworkFolder = targetFramework.ToLowerInvariant()
 
         let platforms =
             if not (String.IsNullOrWhiteSpace buildPlatform) then
@@ -1641,7 +1716,7 @@ module ProjectFile =
                 if not (appendTargetFrameworkToOutputPath project) then
                     Path.Combine("bin", buildConfiguration)
                 elif not (String.IsNullOrEmpty targetFramework) then
-                    Path.Combine("bin", buildConfiguration, targetFramework)
+                    Path.Combine("bin", buildConfiguration, frameworkFolder)
                 elif String.IsNullOrWhiteSpace buildPlatform then
                     failwithf "Unable to find %s output path node in file %s for any known platforms" buildConfiguration project.FileName
                 else
@@ -1657,7 +1732,7 @@ module ProjectFile =
                             let tested = String.Join(", ", attempted)
                             traceWarnfn "No platform specified; found output path node for the %s platform after failing to find one for the following: %s" x tested
                         if (appendTargetFrameworkToOutputPath project) then
-                            Path.Combine(s.TrimEnd [|'\\'|] , targetFramework) |> normalizePath
+                            Path.Combine(s.TrimEnd [|'\\'|] , frameworkFolder) |> normalizePath
                         else
                             s.TrimEnd [|'\\'|] |> normalizePath
 
@@ -1697,21 +1772,19 @@ module ProjectFile =
               Kind = NugetPackageKind.DotnetCliTool
               TargetFramework = None })
 
-    let setOrCreateAutoGenerateBindingRedirects (project:ProjectFile) =
+    /// Turns on AutoGenerateBindingRedirects, unless the project sets it already, to either value.
+    let addAutoGenerateBindingRedirects (project:ProjectFile) =
         let nodes = project.Document |> getDescendants "PropertyGroup"
-        let mutable found = false
-        for node in nodes do
-            for autoNode in node |> getDescendants "AutoGenerateBindingRedirects" do
-                found <- true
-                autoNode.InnerText <- "true"
+        let isSet =
+            nodes
+            |> List.exists (fun node -> node |> getDescendants "AutoGenerateBindingRedirects" |> List.isEmpty |> not)
 
-        if not found then
+        if not isSet then
             match nodes with
-            | x :: _ -> 
+            | x :: _ ->
                 x.AppendChild (createNodeSet "AutoGenerateBindingRedirects" "true" project) |> ignore
+                save false project
             | _ -> ()
-
-        save false project
 
 type PackProcessCache =
     { ReferencesByProjectFilePath : ConcurrentDictionary<string, ProjectFile list>
@@ -1795,6 +1868,10 @@ type ProjectFile with
 
     member this.GetTargetProfiles() =  ProjectFile.getTargetProfiles this
 
+    member this.GetBuildTargetProfiles buildConfiguration buildPlatform =  ProjectFile.getBuildTargetProfiles buildConfiguration buildPlatform this
+
+    member this.GetDeclaredTargetProfiles() =  ProjectFile.getDeclaredTargetProfiles this
+
     member this.AddImportForPaketTargets relativeTargetsPath = ProjectFile.addImportForPaketTargets relativeTargetsPath this
 
     member this.RemoveImportForPaketTargets() =  ProjectFile.removeImportForPaketTargets this
@@ -1807,7 +1884,7 @@ type ProjectFile with
 
     member this.GetAssemblyName () = ProjectFile.getAssemblyName this
 
-    member this.SetOrCreateAutoGenerateBindingRedirects() = ProjectFile.setOrCreateAutoGenerateBindingRedirects this
+    member this.AddAutoGenerateBindingRedirects() = ProjectFile.addAutoGenerateBindingRedirects this
 
     static member LoadFromStream(fullName:string, stream:Stream) = ProjectFile.loadFromStream fullName stream
 
@@ -1892,7 +1969,10 @@ type ProjectFile with
 
     member this.FindOrCreateReferencesFile() = ProjectFile.FindOrCreateReferencesFile (FileInfo this.FileName)
 
-    // searches directory and all subdirectories for the search pattern, skipping known problematic directories
+    // searches directory and all subdirectories for the search pattern, skipping the ones for which
+    // isSkippedSearchDirectory holds, as FindAllFiles does, and also the packages and node_modules folders,
+    // the paket-files folder of the root, the folders with their own paket.dependencies,
+    // and the Linux system roots when searching from /
     static member SearchAllProjectRelatedFiles searchPattern folder : FileInfo [] =
         let paketPath = Path.Combine(folder,Constants.PaketFilesFolderName) |> normalizePath
 
@@ -1908,9 +1988,8 @@ type ProjectFile with
                         try
                             let path = normalizePath di.FullName
                             if di.Name = Constants.DefaultPackagesFolderName then false else
-                            if di.Name = ".git" then false else
-                            if di.Name = ".fable" then false else
                             if di.Name = "node_modules" then false else
+                            if isSkippedSearchDirectory di then false else
                             if topLevel && isLinux && di.FullName = "/sys" then false else
                             if topLevel && isLinux && di.FullName = "/usr" then false else
                             if topLevel && isLinux && di.FullName = "/proc" then false else
@@ -2014,22 +2093,8 @@ type ProjectFile with
             [this]
 
     member this.GetCompileItems (includeReferencedProjects : bool) cache =
-        let getCompileRefs projectFile =
-            projectFile.Document
-            |> getDescendants "Compile"
-            |> Seq.map (fun compileNode -> projectFile, compileNode)
-
-        let getCompileItem (projectFile, compileNode) =
-            let projectFolder = projectFile.FileName |> Path.GetFullPath |> Path.GetDirectoryName
+        let getCompileItem projectFolder compileNode file =
             let sourceFile =
-                let file =
-                    match compileNode |> getAttribute "Include" with
-                    | Some file -> file
-                    | None ->
-                        match compileNode |> getAttribute "Update" with
-                        | Some file -> file
-                        | None -> failwithf "The Compile entry is in unknown format and doesn't contain a Update or Include attribute."
-
                 file
                 |> normalizePath
                 |> fun relPath -> Path.Combine(projectFolder, relPath)
@@ -2059,21 +2124,58 @@ type ProjectFile with
                 BaseDir = compileItem.BaseDir
             })
 
+        let removeItems projectFolder (patterns : string) (items : CompileItem list) =
+            // As in MSBuild, a Remove matches the listed items, case-insensitively, rather than the disk. Unlike in MSBuild,
+            // its patterns with wildcards match none: in SDK projects they mostly target the default items, which Paket
+            // doesn't list
+            let removedFiles =
+                patterns.Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+                |> Seq.map (fun file -> Path.Combine(projectFolder, normalizePath file) |> Path.GetFullPath)
+                |> fun files -> HashSet<string>(files, StringComparer.OrdinalIgnoreCase)
+            items |> List.filter (fun item -> not (removedFiles.Contains(Path.GetFullPath item.SourceFile)))
+
+        // The Compile entries apply in the order of the project file, as in MSBuild:
+        // a <Compile Remove="..." /> only leaves out the files that the entries before it added (GitHub issue #4222)
+        let getProjectItems (projectFile : ProjectFile) =
+            let projectFolder = projectFile.FileName |> Path.GetFullPath |> Path.GetDirectoryName
+            projectFile.Document
+            |> getDescendants "Compile"
+            |> List.fold (fun items compileNode ->
+                match compileNode |> getAttribute "Include" |> Option.orElseWith (fun () -> compileNode |> getAttribute "Update") with
+                | Some file -> getCompileItem projectFolder compileNode file |> getRealItems |> Seq.fold (fun stacked item -> item :: stacked) items
+                | None ->
+                    match compileNode |> getAttribute "Remove" with
+                    | Some patterns -> removeItems projectFolder patterns items
+                    // Entries without Include, Update or Remove, as in an ItemDefinitionGroup, add no file
+                    | None -> items) []
+            // The fold stacks the items in reverse order
+            |> List.rev
+
         this.GetProjects includeReferencedProjects cache
         |> this.ProjectsWithoutTemplates
-        |> Seq.collect getCompileRefs
-        |> Seq.map getCompileItem
-        |> Seq.collect getRealItems
+        |> Seq.collect getProjectItems
 
 
     member self.GetTemplateMetadata () =
         let prop name = self.GetProperty name
+
+        // SDK-style projects (new csproj format) expose several pack-related
+        // properties under a "Package" prefix (e.g. PackageReleaseNotes,
+        // PackageProjectUrl). Fall back to the "Package"-prefixed name when the
+        // plain property isn't present, so both old- and new-style projects work.
+        let propOrPackage name =
+            match prop name with
+            | Some _ as v -> v
+            | None -> prop ("Package" + name)
 
         let propOr name value =
             defaultArg (self.GetProperty name) value
 
         let propMap name value fn =
             defaultArg (self.GetProperty name|>Option.map fn) value
+
+        let propMapOrPackage name value fn =
+            defaultArg (propOrPackage name|>Option.map fn) value
 
         let tryBool (s: string) = Boolean.TryParse s |> function true, value -> value | _ -> false
 
@@ -2089,22 +2191,22 @@ type ProjectFile with
         let optionalInfo =  {
             Title = prop "Title"
             Owners = propMap "Owners" [] splitString
-            ReleaseNotes = prop "ReleaseNotes"
+            ReleaseNotes = propOrPackage "ReleaseNotes"
             Summary = prop "Summary"
             Readme = prop "Readme"
             Language = prop "Langauge"
-            ProjectUrl = prop "ProjectUrl"
-            IconUrl = prop "IconUrl"
+            ProjectUrl = propOrPackage "ProjectUrl"
+            IconUrl = propOrPackage "IconUrl"
             Icon = prop "Icon"
-            LicenseExpression = prop "LicenseExpression"
-            LicenseUrl = prop "LicenseUrl"
+            LicenseExpression = propOrPackage "LicenseExpression"
+            LicenseUrl = propOrPackage "LicenseUrl"
             Copyright = prop "Copyright"
             RepositoryType = prop "RepositoryType"
             RepositoryUrl = prop "RepositoryUrl"
             RepositoryBranch = prop "RepositoryBranch"
             RepositoryCommit = prop "RepositoryCommit"
-            RequireLicenseAcceptance = propMap "RequireLicenseAcceptance" false tryBool
-            Tags = propMap "Tags" [] splitString
+            RequireLicenseAcceptance = propMapOrPackage "RequireLicenseAcceptance" false tryBool
+            Tags = propMapOrPackage "Tags" [] splitString
             DevelopmentDependency = propMap "DevelopmentDependency" false tryBool
             DependencyGroups = []
             ExcludedDependencies = Set.empty //propOr "ExcludedDependencies"

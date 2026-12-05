@@ -5,8 +5,6 @@ open NUnit.Framework
 open Paket.IntegrationTests.TestHelpers
 open Paket
 
-#nowarn "0044" //  Warning FS0044 This construct is deprecated. Use PlatformMatching.extractPlatforms instead
-
 let makeScenarioPath scenario    = Path.Combine("loading-scripts", scenario)
 let paket command scenario       = paket command (makeScenarioPath scenario)
 let directPaket command scenario = directPaket command (makeScenarioPath scenario)
@@ -14,7 +12,7 @@ let scenarioTempPath scenario    = scenarioTempPath (makeScenarioPath scenario)
 let scriptRoot scenario = DirectoryInfo(Path.Combine(scenarioTempPath scenario, ".paket", "load"))
 
 let getLoadScriptDefaultFolder scenario = DirectoryInfo((scriptRoot scenario).FullName)
-let getLoadScriptFolder framework scenario = DirectoryInfo(Path.Combine((getLoadScriptDefaultFolder scenario).FullName, framework |> FrameworkDetection.Extract |> Option.get |> string))
+let getLoadScriptFolder framework scenario = DirectoryInfo(Path.Combine((getLoadScriptDefaultFolder scenario).FullName, (PlatformMatching.forceExtractPlatforms framework).Platforms |> List.exactlyOne |> string))
 
 let getGeneratedScriptFiles framework scenario =
     let frameworkDir = getLoadScriptFolder framework scenario
@@ -70,7 +68,7 @@ let ``simple dependencies generates expected scripts``() =
     let framework = "net4"
     use __ = paket "install" scenario |> fst
 
-    directPaket (sprintf "generate-load-scripts framework %s" framework) scenario |> ignore
+    directPaket (sprintf "generate-load-scripts --framework %s" framework) scenario |> ignore
   
     let files = getGeneratedScriptFiles framework scenario
     
@@ -89,8 +87,7 @@ let ``simple dependencies generates expected scripts``() =
             "nunit.fsx"
         ] |> Set.ofList
   
-    if not isMonoRuntime then // TODO: Fix me
-        Assert.AreEqual(expectedFiles,actualFiles)
+    Assert.AreEqual(expectedFiles,actualFiles)
 
 
 [<Test; Category("scriptgen")>]
@@ -99,7 +96,7 @@ let ``fslab generates expected load of package loader script``() =
     let framework = "net4"
     use __ = paket "install" scenario |> fst
 
-    directPaket (sprintf "generate-load-scripts framework %s" framework) scenario |> ignore
+    directPaket (sprintf "generate-load-scripts --framework %s" framework) scenario |> ignore
   
     let files = getGeneratedScriptFiles framework scenario
 
@@ -147,7 +144,7 @@ let ``fails on wrong framework given`` () =
     use __ = paket "install" scenario |> fst
 
     let failure = Assert.Throws<ProcessFailedWithExitCode> (fun () ->
-        let result = directPaket "generate-load-scripts framework foo framework bar framework net45" scenario
+        let result = directPaket "generate-load-scripts --framework foo --framework bar --framework net45" scenario
         printf "%s" result
     )
     let message = failure.ToString()
@@ -164,14 +161,14 @@ let ``fails on wrong scripttype given`` () =
     use __ = paket "install" scenario |> fst
 
     let failure = Assert.Throws<ProcessFailedWithExitCode> (fun () ->
-        let result = directPaket (sprintf "generate-load-scripts type foo type bar framework net45") scenario
+        let result = directPaket (sprintf "generate-load-scripts --type foo --type bar --framework net45") scenario
         printf "%s" result
     )
     let message = failure.ToString()
     printfn "%s" message
 
     // This is handled at the parser level.
-    Assert.IsTrue(message.Contains "parameter 'type' must be followed by <csx|fsx>, but was 'foo'")
+    Assert.IsTrue(message.Contains "parameter '--type' must be followed by <csx|fsx>, but was 'foo'")
 
 
 [<Test; Category("scriptgen")>]
@@ -179,7 +176,7 @@ let ``issue 1676 casing`` () =
     let scenario = "issue-1676"
     use __ = paket "install" scenario |> fst
 
-    directPaket "generate-load-scripts framework net46" scenario |> ignore<string>
+    directPaket "generate-load-scripts --framework net46" scenario |> ignore<string>
 
     let expectations = [
         "entityframework.csx", [
@@ -204,7 +201,7 @@ let ``mscorlib excluded from f# script`` () =
     let scenario = "mscorlib"
     use __ = paket "install" scenario |> fst
 
-    directPaket "generate-load-scripts framework net46" scenario |> ignore<string>
+    directPaket "generate-load-scripts --framework net46" scenario |> ignore<string>
 
     let scriptRootDir = scriptRoot scenario
     let hasFilesWithMsCorlib =
@@ -228,7 +225,7 @@ let ``fsharp.core excluded from f# script`` () =
     let scenario = "fsharpcore"
     use __ = paket "install" scenario |> fst
 
-    directPaket "generate-load-scripts framework net46" scenario |> ignore<string>
+    directPaket "generate-load-scripts --framework net46" scenario |> ignore<string>
 
     let scriptRootDir = scriptRoot scenario
     let hasFilesWithFsharpCore =
@@ -247,6 +244,45 @@ let ``generates script on install`` () =
     use __ = paket "install" scenario |> fst
     
     nHibernate35Expectations |> assertExpectations scenario ExpectationType.ShouldContain
+
+[<Test; Category("scriptgen dependencies")>]
+let ``#3238 restore regenerates load scripts when .paket/load folder is missing`` () =
+    let scenario = "dependencies-file-flag"
+    use __ = paket "install" scenario |> fst
+
+    nHibernate35Expectations |> assertExpectations scenario ExpectationType.ShouldContain
+
+    // Simulate a user deleting the generated load scripts without touching paket.lock.
+    let loadDir = scriptRoot scenario
+    loadDir.Refresh()
+    Assert.IsTrue(loadDir.Exists, "load scripts folder should exist after install")
+    Directory.Delete(loadDir.FullName, true)
+    loadDir.Refresh()
+    Assert.IsFalse(loadDir.Exists, "load scripts folder should have been deleted")
+
+    // Restore should detect the missing load scripts and not early-exit,
+    // regenerating them even though the lock file hash is unchanged.
+    directPaket "restore" scenario |> ignore<string>
+
+    nHibernate35Expectations |> assertExpectations scenario ExpectationType.ShouldContain
+
+[<Test; Category("scriptgen")>]
+let ``#2785 update --no-install leaves the load scripts to the restore`` () =
+    // generate_load_scripts: true, and nothing restored yet
+    let scenario = "issue-2939"
+    let cleanup, output = paket "update --no-install" scenario
+    use __ = cleanup
+    StringAssert.Contains("The load scripts will be generated by the next paket restore", output)
+
+    let tempPath = scenarioTempPath scenario
+    Assert.IsTrue(File.Exists(Path.Combine(tempPath, "paket.lock")), "update should write paket.lock")
+    Assert.IsFalse(Directory.Exists(Path.Combine(tempPath, "packages", "Newtonsoft.Json")), "--no-install should not download the packages")
+    Assert.IsFalse((scriptRoot scenario).Exists, "--no-install should not generate the load scripts")
+
+    directPaket "restore" scenario |> ignore<string>
+
+    let newtonsoftScript = Path.Combine((scriptRoot scenario).FullName, "Newtonsoft.Json.fsx")
+    Assert.IsTrue(File.Exists newtonsoftScript, "restore should generate the load scripts")
 
 [<Test; Category("scriptgen dependencies")>]
 let ``issue 2156 netstandard`` () =

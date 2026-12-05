@@ -2,20 +2,21 @@ source https://api.nuget.org/v3/index.json
 
 storage: none
 content: none
+# net10.0 for Paket.Core, the CLI and the tests, netstandard2.0 for FSharp.DependencyManager.Paket,
+# net461 for Paket.LegacyStub
+framework: net10.0, netstandard2.0, net461
 
 nuget Newtonsoft.Json >= 10.0.3 redirects: force
-nuget Argu >= 5.1.0
+# Argu 6.1.2 to 6.2.2 carry regressions of fsprojects/Argu#127 in the parsing of subcommands
+nuget Argu >= 6.2.3
 nuget FSharp.Core >= 6.0.3
-nuget Chessie >= 0.6
+nuget FsToolkit.ErrorHandling >= 5.2.0 framework: net10.0
 nuget Mono.Cecil ~> 0.11.1
 
 nuget System.Security.Cryptography.ProtectedData >= 4.4
 
-nuget NETStandard.Library ~> 2.0
 nuget System.Net.Http.WinHttpHandler >= 4.5
 nuget Nuget.Packaging
-nuget Microsoft.Win32.Registry
-nuget System.Diagnostics.TraceSource
 
 # these two are not public dependencies, they're used for build-time only
 # therefore, treat them as private.
@@ -23,36 +24,35 @@ nuget Microsoft.NETFramework.ReferenceAssemblies.net461 copy_local: true
 nuget DotNet.ReproducibleBuilds copy_local: true
 
 # tests
-nuget Moq
-nuget FSCheck
-nuget FSharp.Compiler.Service
+nuget FSCheck ~> 2.15
+# FSharp.DependencyManager.Paket runs inside fsi, which loads its own FSharp.Core: a newer one than
+# the fsi of the SDK, e.g. 11.0 for the 10.1 of SDK 10.0.400, would keep it from loading. FCS 43.9 pins
+# FSharp.Core to 9.0, without the upper bound a FSharp.Core constraint would write in the nuspecs.
+nuget FSharp.Compiler.Service < 43.10
 
 nuget NUnit ~> 3.12.0
 nuget NUnit3TestAdapter ~> 3.13.0
 nuget Microsoft.NET.Test.Sdk ~> 16.2.0
 
-nuget Fake.Core.ReleaseNotes ~> 5.20.4
+nuget Fake.Core.ReleaseNotes ~> 6.2
+nuget Fake.IO.FileSystem ~> 6.2
 
-github fsharp/FAKE:0341a2e614eb2a7f34607cec914eb0ed83ce9add src/app/FakeLib/Globbing/Globbing.fs
-github fsprojects/FSharp.TypeProviders.SDK:dc5ac01a1ac288eceb1fd6f12a5d388236f4f8e5 src/AssemblyReader.fs
-github forki/FsUnit FsUnit.fs
-
-group Build
+# The modules build.fsx is written against. They are loaded through the scripts that
+# `paket generate-load-scripts` writes to .paket/load/net10.0/BuildScript/, so this group has to
+# resolve for the framework `dotnet fsi` runs on.
+#
+# `generate_load_scripts: true` is deliberately not used here: the restore would then generate one
+# folder per framework represented by *all* the groups of the lock file, net461 and netstandard2.0
+# of the main group included.
+group BuildScript
   content: none
-  framework >= net461
+  framework: net10.0
   source https://api.nuget.org/v3/index.json
-  source https://ci.appveyor.com/nuget/fsharp-formatting
 
-  nuget FAKE < 5
-  nuget FSharp.Formatting prerelease
-  nuget System.ValueTuple
-  nuget Microsoft.AspNet.Razor
-  nuget ILRepack
-
-  github fsharp/FAKE modules/Octokit/Octokit.fsx
-
-  # Note: this package was produced using https://github.com/jaredpar/xcopy-msbuild and contains the two directories ".NETFramework\v4.5" and ".NETPortable\v4.5"
-  nuget 0x53A.ReferenceAssemblies.Paket 0.2.0
-
-  # add icon to exe
-  github enricosada/add_icon_to_exe:e11eda501acea369ac2950beb34b8888495bf21f rh/ResourceHacker.exe
+  nuget Fake.Core.Target 6.2.0
+  nuget Fake.Core.ReleaseNotes 6.2.0
+  nuget Fake.Core.UserInput 6.2.0
+  nuget Fake.IO.FileSystem 6.2.0
+  nuget Fake.DotNet.Cli 6.2.0
+  nuget Fake.DotNet.Paket 6.2.0
+  nuget Fake.Tools.Git 6.2.0

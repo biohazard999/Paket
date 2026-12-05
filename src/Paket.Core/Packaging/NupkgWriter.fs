@@ -274,8 +274,8 @@ module internal NupkgWriter =
         let entries = System.Collections.Generic.List<_>()
 
         let fixRelativePath (p:string) =
-            let isWinDrive = Regex(@"^\w:\\.*", RegexOptions.Compiled).IsMatch
-            let isNixRoot = Regex(@"^\/.*", RegexOptions.Compiled).IsMatch
+            let isWinDrive : string -> bool = Regex(@"^\w:\\.*", RegexOptions.Compiled).IsMatch
+            let isNixRoot : string -> bool = Regex(@"^\/.*", RegexOptions.Compiled).IsMatch
 
             let prepend,path =
                 match p with
@@ -295,7 +295,7 @@ module internal NupkgWriter =
 
         let exclusions =
             optional.FilesExcluded
-            |> List.map (fun e -> Path.Combine(workingDir,e) |> fixRelativePath |> Fake.Globbing.isMatch)
+            |> List.map (fun e -> Path.Combine(workingDir,e) |> fixRelativePath |> Globbing.isMatch)
 
         let isExcluded p =
             let path = DirectoryInfo(p).FullName

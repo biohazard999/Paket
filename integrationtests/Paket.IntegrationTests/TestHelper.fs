@@ -1,14 +1,54 @@
 ﻿[<AutoOpen>]
 module Paket.IntegrationTests.TestHelpers
 
-open Fake
 open Paket
 open System
 open NUnit.Framework
 open FsUnit
 open System
 open System.IO
+open System.IO.Compression
+open System.Diagnostics
 open Paket.Logging
+
+let (@@) path1 (path2:string) = Path.Combine(path1, path2.TrimStart [|'\\'; '/'|])
+let (</>) (path1:string) (path2:string) = Path.Combine(path1, path2)
+let FullName (path:string) = Path.GetFullPath path
+let checkFileExists fileName = if not (File.Exists fileName) then failwithf "File %s does not exist." fileName
+
+/// Copies the files of source, with their subfolders, into target
+let copyDir target source =
+    for file in Directory.GetFiles(source, "*", SearchOption.AllDirectories) do
+        let newFile = target @@ Path.GetRelativePath(source, file)
+        Directory.CreateDirectory(Path.GetDirectoryName newFile) |> ignore
+        File.Copy(file, newFile, true)
+
+/// Runs the process and returns its exit code; with silent, its output goes to errorF and messageF
+/// instead of the console. Fails when the process doesn't exit before the timeout.
+let execProcess (configure: ProcessStartInfo -> unit) (timeout: TimeSpan) silent errorF messageF =
+    use proc = new Process()
+    proc.StartInfo.UseShellExecute <- false
+    configure proc.StartInfo
+    if silent then
+        proc.StartInfo.RedirectStandardOutput <- true
+        proc.StartInfo.RedirectStandardError <- true
+        proc.ErrorDataReceived.Add(fun d -> if not (isNull d.Data) then errorF d.Data)
+        proc.OutputDataReceived.Add(fun d -> if not (isNull d.Data) then messageF d.Data)
+    try
+        proc.Start() |> ignore
+    with exn -> failwithf "Start of process %s failed. %s" proc.StartInfo.FileName exn.Message
+    if silent then
+        proc.BeginErrorReadLine()
+        proc.BeginOutputReadLine()
+    if not (proc.WaitForExit(int timeout.TotalMilliseconds)) then
+        try
+            proc.Kill()
+        with _ ->
+            traceErrorfn "Could not kill process %s %s after timeout." proc.StartInfo.FileName proc.StartInfo.Arguments
+        failwithf "Process %s %s timed out." proc.StartInfo.FileName proc.StartInfo.Arguments
+    // The overload without a timeout also waits for the end of the redirected streams
+    proc.WaitForExit()
+    proc.ExitCode
 
 let disableScenarioCleanup = false // change to true to debug a single test temporarily.
 
@@ -20,18 +60,7 @@ let dotnetToolPath =
     | s -> s
 
 let paketToolPath =
-#if PAKET_NETCORE
-    dotnetToolPath, FullName(__SOURCE_DIRECTORY__ + "../../../bin/net9/paket.dll")
-#else
-    "", FullName(__SOURCE_DIRECTORY__ + "../../../bin/net461/paket.exe")
-#endif
-
-let paketBootstrapperToolPath =
-#if PAKET_NETCORE
-    dotnetToolPath, FullName(__SOURCE_DIRECTORY__ + "../../../bin_bootstrapper/net9/paket.bootstrapper.dll")
-#else
-    "", FullName(__SOURCE_DIRECTORY__ + "../../../bin_bootstrapper/net461/paket.bootstrapper.exe")
-#endif
+    dotnetToolPath, FullName(__SOURCE_DIRECTORY__ + "../../../bin/net10.0/paket.dll")
 
 let integrationTestPath = FullName(__SOURCE_DIRECTORY__ + "../../../integrationtests/scenarios")
 let scenarioTempPath scenario = Path.Combine(integrationTestPath,scenario,"temp")
@@ -75,7 +104,7 @@ let prepare scenario =
     try
         let originalScenarioPath = originalScenarioPath scenario
         let scenarioPath = createScenarioDir scenario
-        CopyDir scenarioPath originalScenarioPath (fun _ -> true)
+        copyDir scenarioPath originalScenarioPath
 
         for ext in ["fsproj";"csproj";"vcxproj";"template";"json"] do
             for file in Directory.GetFiles(scenarioPath, (sprintf "*.%stemplate" ext), SearchOption.AllDirectories) do
@@ -86,18 +115,102 @@ let prepare scenario =
         if not (isNull shouldDispose) then shouldDispose.Dispose()
 
 
-let prepareSdk scenario =
+let private copyRestoreTargets scenario =
     let tmpPaketFolder = (scenarioTempPath scenario) @@ ".paket"
     let targetsFile = FullName(__SOURCE_DIRECTORY__ + "../../../src/Paket.Core/embedded/Paket.Restore.targets")
-    let paketExe = snd paketToolPath
-
-    setEnvironVar "PaketExePath" paketExe
-    let cleanup = prepare scenario
     if (not (Directory.Exists tmpPaketFolder)) then
         Directory.CreateDirectory tmpPaketFolder |> ignore
 
-    FileHelper.CopyFile tmpPaketFolder targetsFile
+    File.Copy(targetsFile, tmpPaketFolder @@ Path.GetFileName targetsFile, true)
+
+let prepareSdk scenario =
+    let paketExe = snd paketToolPath
+
+    Environment.SetEnvironmentVariable("PaketExePath", paketExe)
+    let cleanup = prepare scenario
+    copyRestoreTargets scenario
     cleanup
+
+/// The version of the Paket tool package packTool makes. Any version does: the package is made
+/// again for each test, from the build under test, and installed into a scenario folder.
+let paketToolPackageVersion = "0.0.0-integrationtest"
+
+/// Packs the paket of bin/net10.0 as a .NET tool into the folder, the way PackAsTool lays it out
+let private packTool folder =
+    let toolDir = FullName(__SOURCE_DIRECTORY__ + "../../../bin/net10.0")
+    Directory.CreateDirectory folder |> ignore
+    use zip = ZipFile.Open(folder @@ $"Paket.%s{paketToolPackageVersion}.nupkg", ZipArchiveMode.Create)
+    let addText (name:string) (text:string) =
+        use writer = new StreamWriter(zip.CreateEntry(name).Open())
+        writer.Write text
+    addText "Paket.nuspec" (sprintf """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>Paket</id>
+    <version>%s</version>
+    <authors>Paket</authors>
+    <description>The paket under test, packed as a .NET tool</description>
+    <packageTypes>
+      <packageType name="DotnetTool" />
+    </packageTypes>
+  </metadata>
+</package>
+""" paketToolPackageVersion)
+    addText "tools/net10.0/any/DotnetToolSettings.xml" """<?xml version="1.0" encoding="utf-8"?>
+<DotNetCliTool Version="1">
+  <Commands>
+    <Command Name="paket" EntryPoint="paket.dll" Runner="dotnet" />
+  </Commands>
+</DotNetCliTool>
+"""
+    for file in Directory.GetFiles(toolDir, "*", SearchOption.AllDirectories) do
+        let relativePath = file.Substring(toolDir.Length).TrimStart(Path.DirectorySeparatorChar).Replace('\\', '/')
+        zip.CreateEntryFromFile(file, "tools/net10.0/any/" + relativePath) |> ignore
+
+/// Like prepareSdk, but lets Paket.Restore.targets find paket on its own, the way it does
+/// for a user of the Paket .NET tool. Returns the cleanup, the full version of the paket
+/// under test (with its "+<commit>"), and the environment to run dotnet with.
+/// The tool is packed from bin/net10.0 into a feed of the scenario, the only source of its
+/// nuget.config, and installed into a packages folder of the scenario: the global one may
+/// hold a package of the same version.
+let prepareSdkForTool scenario =
+    let productVersion =
+        Diagnostics.FileVersionInfo.GetVersionInfo(FullName(__SOURCE_DIRECTORY__ + "../../../bin/net10.0/paket.dll")).ProductVersion
+
+    let cleanup = prepare scenario
+    copyRestoreTargets scenario
+    let scenarioPath = scenarioTempPath scenario
+    let feed = scenarioPath @@ "tool-feed"
+    packTool feed
+    File.WriteAllText(
+        scenarioPath @@ "nuget.config",
+        sprintf """<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="paket-build" value="%s" />
+  </packageSources>
+</configuration>
+""" feed)
+    // A manifest of its own, so that dotnet doesn't walk up to the one of the Paket repository,
+    // neither to run `dotnet paket` nor to install a local tool
+    Directory.CreateDirectory(scenarioPath @@ ".config") |> ignore
+    File.WriteAllText(scenarioPath @@ ".config" @@ "dotnet-tools.json", """{ "version": 1, "isRoot": true, "tools": {} }""")
+
+    let env = [
+        "NUGET_PACKAGES", scenarioPath @@ "nuget-packages"
+        // dotnet keeps the folder where it first restored each version of a local tool in a cache of
+        // the user, ~/.dotnet/toolResolverCache, and doesn't update it for another NUGET_PACKAGES: a
+        // local tool installed in another scenario would run the one of the first scenario, or fail
+        // once it is cleaned up
+        "DOTNET_CLI_HOME", scenarioPath @@ "dotnet-home"
+        // prepareSdk sets it for the whole test process
+        "PaketExePath", ""
+        // The Linux CI sets it, and it makes the restore ask for Microsoft.WindowsDesktop.App.Ref,
+        // which the feed of the scenario doesn't have
+        "EnableWindowsTargeting", "false"
+    ]
+    cleanup, productVersion, env
 
 type OutputMsg =
   { IsError : bool; Message : string }
@@ -125,7 +238,7 @@ let directToolEx env isPaket toolInfo commands workingDir =
 
     #if INTERACTIVE
     let result =
-        ExecProcessWithLambdas (fun info ->
+        execProcess (fun info ->
           info.FileName <- processFilename
           info.WorkingDirectory <- workingDir
           info.Arguments <- processArgs)
@@ -139,6 +252,11 @@ let directToolEx env isPaket toolInfo commands workingDir =
     #else
     Environment.SetEnvironmentVariable("PAKET_DETAILED_ERRORS", "true")
     Environment.SetEnvironmentVariable("PAKET_DETAILED_WARNINGS", "true")
+    // execProcess ends with an unbounded WaitForExit(), which returns only once the
+    // redirected streams reach EOF -- the timeout below does not cover it. With node reuse on,
+    // `dotnet build/run/pack` leaves MSBuild worker nodes behind that inherit those handles, so
+    // EOF never comes and the run hangs silently. Children inherit this variable.
+    Environment.SetEnvironmentVariable("MSBUILDDISABLENODEREUSE", "1")
     printfn "%s> %s %s" workingDir (if isPaket then "paket" else processFilename) processArgs
     let perfMessages = ResizeArray()
     let msgs = ResizeArray<OutputMsg>()
@@ -154,7 +272,7 @@ let directToolEx env isPaket toolInfo commands workingDir =
 
     let result =
         try
-            ExecProcessWithLambdas (fun info ->
+            execProcess (fun info ->
               info.FileName <- processFilename
               for key, value in env do
                 info.EnvironmentVariables.[key] <- value
@@ -169,7 +287,7 @@ let directToolEx env isPaket toolInfo commands workingDir =
             if exn.Message.Contains "timed out" then
                 printfn "PROCESS TIMED OUT, OUTPUT WAS: "
             else
-                printfn "ExecProcessWithLambdas failed. Output was: "
+                printfn "execProcess failed. Output was: "
 
             for { IsError = isError; Message = msg } in msgs do
                 printfn "%s%s" (if isError then "ERR: " else "") msg

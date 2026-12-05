@@ -1,8 +1,6 @@
 #if INTERACTIVE
 System.IO.Directory.SetCurrentDirectory __SOURCE_DIRECTORY__
 #r "../../packages/test/NUnit/lib/net45/nunit.framework.dll"
-#r "../../packages/build/FAKE/tools/Fakelib.dll"
-#r "../../packages/Chessie/lib/net40/Chessie.dll"
 #r "../../bin/paket.core.dll"
 #load "../../paket-files/test/forki/FsUnit/FsUnit.fs"
 #load "TestHelper.fs"
@@ -11,7 +9,6 @@ open Paket.IntegrationTests.TestHelpers
 module Paket.IntegrationTests.ResolverSkipsConflictsFastSpecs
 #endif
 
-open Fake
 open Paket
 open System
 open NUnit.Framework
@@ -41,11 +38,6 @@ let ``#2289 Paket 4.x install command takes hours to complete``() =
     |> shouldBeSmallerThan (SemVer.Parse "3.0")
 
 [<Test>]
-#if NO_UNIT_PLATFORMATTRIBUTE
-[<Ignore "PlatformAttribute not supported by netstandard NUnit">]
-#else
-[<Platform("Net")>]
-#endif
 let ``#1174 Should find Ninject error``() =
     updateShouldFindPackageConflict "Ninject" "i001174-resolve-fast-conflict"
 

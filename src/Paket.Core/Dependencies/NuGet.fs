@@ -283,99 +283,25 @@ let DownloadLicense(root,force,packageName:PackageName,version:SemVerInfo,licens
                 if verbose then
                     verbosefn "Downloading license for %O %O to %s" packageName version targetFileName
 
-                let request = HttpWebRequest.Create(Uri licenseUrl) :?> HttpWebRequest
-#if NETSTANDARD1_6 || NETSTANDARD2_0
-                // Note: this code is not working on regular non-dotnetcore
-                // "This header must be modified with the appropriate property."
-                // But we don't have the UserAgent API available.
-                // We should just switch to HttpClient everywhere.
-                request.Headers.[HttpRequestHeader.UserAgent] <- "Paket"
-#else
-                request.UserAgent <- "Paket"
-                request.AutomaticDecompression <- DecompressionMethods.GZip ||| DecompressionMethods.Deflate
-                request.Timeout <- 3000
-#endif
+                let uri = Uri licenseUrl
+                // A package must not copy a local file, e.g. file:///home/me/.ssh/id_rsa, as its license
+                if uri.Scheme <> Uri.UriSchemeHttp && uri.Scheme <> Uri.UriSchemeHttps then
+                    if verboseRequest then
+                        traceWarnfn $"Could not download license for {packageName} {version} from %s{licenseUrl}: only http and https urls are downloaded."
+                else
+                    // Without auth, the handler sends the default credentials through the proxy of the url
+                    let client = NetUtils.createHttpClient(licenseUrl, None)
+                    use _ = Profile.startCategory Profile.Category.NuGetRequest
+                    let! tok = Async.CancellationToken
+                    do! client.DownloadFileTaskAsync(uri, tok, targetFileName) |> Async.AwaitTaskWithoutAggregate
 
-                request.UseDefaultCredentials <- true
-                request.Proxy <- NetUtils.getDefaultProxyFor licenseUrl
-                use _ = Profile.startCategory Profile.Category.NuGetRequest
-                use! httpResponse = request.AsyncGetResponse()
-
-                use httpResponseStream = httpResponse.GetResponseStream()
-
-                let bufferSize = 4096
-                let buffer : byte [] = Array.zeroCreate bufferSize
-                let bytesRead = ref -1
-
-                use fileStream = File.Create(targetFileName)
-
-                while !bytesRead <> 0 do
-                    let! bytes = httpResponseStream.AsyncRead(buffer, 0, bufferSize)
-                    bytesRead := bytes
-                    do! fileStream.AsyncWrite(buffer, 0, !bytesRead)
-
-                if verbose then
-                    verbosefn "License for %O %O downloaded from %s." packageName version licenseUrl
+                    if verbose then
+                        verbosefn $"License for {packageName} {version} downloaded from %s{licenseUrl}."
             with
             | exn ->
                 if verboseRequest then
                     traceWarnfn "Could not download license for %O %O from %s.%s    %O" packageName version licenseUrl Environment.NewLine exn
     }
-
-let private getFilesMatching targetFolder searchPattern subFolderName filesDescriptionForVerbose =
-    let files =
-        let dir = DirectoryInfo(targetFolder)
-        let dirFullPath = Path.GetFullPath targetFolder
-        let path = Path.Combine(dir.FullName.ToLower(), subFolderName)
-        if dir.Exists then
-            dir.GetDirectories()
-            |> Array.filter (fun fi -> String.equalsIgnoreCase fi.FullName path)
-            |> Array.collect (fun dir -> dir.GetFiles(searchPattern, SearchOption.AllDirectories))
-            |> Array.map (fun file ->
-                let fullPath = Path.GetFullPath file.FullName
-                { UnparsedPackageFile.FullPath = fullPath
-                  UnparsedPackageFile.PathWithinPackage = fullPath.Substring(dirFullPath.Length + 1).Replace("\\", "/") })
-        else
-            [||]
-
-    if Logging.verbose then
-        if Array.isEmpty files then
-            verbosefn "No %s found in %s matching %s" filesDescriptionForVerbose targetFolder searchPattern
-        else
-            let s = String.Join(Environment.NewLine + "  - ",files |> Array.map (fun l -> l.FullPath))
-            verbosefn "%s found in %s matching %s:%s  - %s" filesDescriptionForVerbose targetFolder searchPattern Environment.NewLine s
-
-    files
-
-let private getFiles targetFolder subFolderName filesDescriptionForVerbose =
-    getFilesMatching targetFolder "*.*" subFolderName filesDescriptionForVerbose
-
-/// Finds all libraries in a nuget package.
-[<Obsolete "Use GetContent instead">]
-let GetLibFiles targetFolder =
-    let libs = getFiles targetFolder "lib" "libraries"
-    let refs = getFiles targetFolder "ref" "libraries"
-    let runtimeLibs = getFiles targetFolder "runtimes" "libraries"
-    refs
-    |> Array.append libs
-    |> Array.append runtimeLibs
-    |> Array.filter (fun p ->
-        let ext = System.IO.Path.GetExtension p.FullPath
-
-        ".dll".Equals(ext, StringComparison.OrdinalIgnoreCase))
-
-/// Finds all targets files in a nuget package.
-[<Obsolete "Use GetContent instead">]
-let GetTargetsFiles(targetFolder, pkg : PackageName) =
-    let packageId = pkg.CompareString
-    getFiles targetFolder "build" ".targets files"
-    |> Array.filter (fun p ->
-        let name = System.IO.Path.GetFileName p.FullPath
-        name.Equals(packageId + ".targets", StringComparison.OrdinalIgnoreCase) || name.Equals(packageId + ".props", StringComparison.OrdinalIgnoreCase))
-
-/// Finds all analyzer files in a nuget package.
-[<Obsolete "Use GetContent instead">]
-let GetAnalyzerFiles targetFolder = getFilesMatching targetFolder "*.dll" "analyzers" "analyzer dlls"
 
 let tryNuGetV3 (auth, nugetV3Url, package:PackageName) =
     NuGetV3.findVersionsForPackage(nugetV3Url, auth, package)
@@ -880,7 +806,7 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                     return true
                 | _ ->
                 // discover the link on the fly
-                let downloadUrl = ref ""
+                let mutable downloadUrl = ""
                 let mutable didDownload = false
                 try
                     let sw = System.Diagnostics.Stopwatch.StartNew()
@@ -905,10 +831,10 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                                 printfn "Downloading with combined url. Source: %s DownloadLink: %s Combined: %s" sourceUrl nugetPackage.DownloadLink (uri.ToString())
                             uri
 
-                    downloadUrl := downloadUri.ToString()
+                    downloadUrl <- downloadUri.ToString()
 
                     if authenticated && verbose then
-                        tracefn "Downloading from %O to %s" !downloadUrl targetFileName
+                        tracefn "Downloading from %O to %s" downloadUrl targetFileName
 
                     ensureDir targetFileName
 
@@ -939,7 +865,7 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                     let requestTokenSource = System.Threading.CancellationTokenSource.CreateLinkedTokenSource cancellationToken
                     requestTokenSource.CancelAfter requestTimeout
 
-                    let client = NetUtils.createHttpClient(!downloadUrl, source.Auth.Retrieve (attempt <> 0))
+                    let client = NetUtils.createHttpClient(downloadUrl, source.Auth.Retrieve (attempt <> 0))
 
                     let lastSpeedMeasure = Stopwatch.StartNew()
                     let mutable readSinceLastMeasure = 0L
@@ -957,7 +883,7 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
 
                     let bufferSize = 1024 * 10
                     let buffer : byte [] = Array.zeroCreate bufferSize
-                    let bytesRead = ref -1
+                    let mutable bytesRead = -1
 
                     let tmpFile = Path.GetDirectoryName targetFileName + Path.GetRandomFileName() + ".paket_tmp"
                     try
@@ -967,7 +893,7 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                             let printProgress = not Console.IsOutputRedirected
 
                             let length = try Some httpResponseStream.Length with :? System.NotSupportedException -> None
-                            while !bytesRead <> 0 do
+                            while bytesRead <> 0 do
                                 if printProgress && lastSpeedMeasure.Elapsed > TimeSpan.FromSeconds(10.) then
                                     // report speed and progress
                                     let speed = int (float readSinceLastMeasure * 8. / float lastSpeedMeasure.ElapsedMilliseconds)
@@ -975,7 +901,7 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                                         match length with
                                         | Some l -> sprintf "%d" (int (pos * 100L / l))
                                         | None -> "Unknown"
-                                    tracefn "Still downloading from %O to %s (%d kbit/s, %s %%)" !downloadUrl tmpFile speed percent
+                                    tracefn "Still downloading from %O to %s (%d kbit/s, %s %%)" downloadUrl tmpFile speed percent
                                     readSinceLastMeasure <- 0L
                                     lastSpeedMeasure.Restart()
 
@@ -984,8 +910,8 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                                 streamReadWriteTokenSource.CancelAfter streamReadWriteTimeout
                                 // if there is no response for streamReadWriteTimeout milliseconds -> abort
                                 let! bytes = httpResponseStream.ReadAsync(buffer, 0, bufferSize, streamReadWriteTokenSource.Token) |> Async.AwaitTaskWithoutAggregate
-                                bytesRead := bytes
-                                do! fileStream.WriteAsync(buffer, 0, !bytesRead, streamReadWriteTokenSource.Token) |> Async.AwaitTaskWithoutAggregate
+                                bytesRead <- bytes
+                                do! fileStream.WriteAsync(buffer, 0, bytesRead, streamReadWriteTokenSource.Token) |> Async.AwaitTaskWithoutAggregate
                                 readSinceLastMeasure <- readSinceLastMeasure + int64 bytes
                                 pos <- pos + int64 bytes }
                         // close/dispose filestream such that we can move
@@ -1027,9 +953,9 @@ let private downloadAndExtractPackage(alternativeProjectRoot, root, isLocalOverr
                       | _ -> false)
                         ->  traceWarnfn "Could not download %O %O.%s    %s.%sRetry." packageName version Environment.NewLine exn.Message Environment.NewLine
                             return! download false (attempt + 1)
-                | inner when String.IsNullOrWhiteSpace !downloadUrl ->
+                | inner when String.IsNullOrWhiteSpace downloadUrl ->
                     return rethrowf exn inner "Could not download %O %O." packageName version
-                | inner -> return rethrowf exn inner "Could not download %O %O from %s." packageName version !downloadUrl }
+                | inner -> return rethrowf exn inner "Could not download %O %O from %s." packageName version downloadUrl }
 
     async {
         configResolved.Path |> Option.iter SymlinkUtils.delete

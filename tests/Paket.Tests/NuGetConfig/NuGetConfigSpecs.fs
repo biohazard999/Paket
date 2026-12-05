@@ -9,13 +9,10 @@ open PackageSources
 open System.Security.Cryptography
 open System.Text
 open System
-open Chessie.ErrorHandling
 open System.Xml
 open TestHelpers
 
-#if TESTSUITE_RUNS_ON_DOTNETCORE
 open System.Runtime.InteropServices
-#endif
 
 let parse fileName = 
     FileInfo(fileName)
@@ -26,11 +23,9 @@ let parse fileName =
 [<Test>]
 let ``can detect encrypted passwords in nuget.config``() = 
 
-#if TESTSUITE_RUNS_ON_DOTNETCORE
     if not(RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) then
         //TODO not create a secrect, just check the parse fails with an error
         Assert.Ignore("ProtectedData.Protect is supported only on windows")
-#endif
 
     ensureDir()
     // encrypted password is machine-specific, thus cannot be hardcoded in test file and needs to be generated dynamically
@@ -98,7 +93,7 @@ let ``ignores disabled nuget feed from upstream`` () =
                 [ "MyGetDuality", ("https://www.myget.org/F/6416d9912a7c4d46bc983870fb440d25/", None) ]
                 |> Map.ofList }
     
-    let next = NugetConfig.GetConfigNode (FileInfo "NuGetConfig/ConfigWithDisabledFeedFromUpstream.xml") |> Trial.returnOrFail
+    let next = NugetConfig.GetConfigNode (FileInfo "NuGetConfig/ConfigWithDisabledFeedFromUpstream.xml") |> returnOrFail
     let overridden = NugetConfig.OverrideConfig upstream next
     overridden
     |> shouldEqual

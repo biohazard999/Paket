@@ -9,7 +9,7 @@ open Paket
 
 [<Test>]
 let ``install should redirect required assemblies only``() = 
-    use __ = paket "install --redirects --createnewbindingfiles" "i001187-binding-redirect" |> fst
+    use __ = paket "install --redirects --create-new-binding-files" "i001187-binding-redirect" |> fst
 
     let path = Path.Combine(scenarioTempPath "i001187-binding-redirect")
     let config1Path = Path.Combine(path, "Project1", "app.config")
@@ -89,7 +89,7 @@ let ``#2408 should report wrong app.config parsing``() =
     
 [<Test>]
 let ``#1218 install should replace paket's binding redirects with required only``() = 
-    use __ = paket "install --redirects --createnewbindingfiles" "i001218-binding-redirect" |> fst
+    use __ = paket "install --redirects --create-new-binding-files" "i001218-binding-redirect" |> fst
 
     let path = Path.Combine(scenarioTempPath "i001218-binding-redirect")
     let config1Path = Path.Combine(path, "Project1", "app.config")
@@ -166,7 +166,7 @@ let ``#1218 install should replace paket's binding redirects with required only`
 
 [<Test>]
 let ``#1270 redirects from references``() = 
-    use __ = paket "install --createnewbindingfiles" "i001270-force-redirects" |> fst
+    use __ = paket "install --create-new-binding-files" "i001270-force-redirects" |> fst
     let path = Path.Combine(scenarioTempPath "i001270-force-redirects")
     let configPath = Path.Combine(path, "MyClassLibrary", "MyClassLibrary2", "app.config")
 
@@ -223,3 +223,18 @@ let ``#1783 generates binding redirect when assembly with different version of m
     let config = File.ReadAllText(configPath) |> normalizeLineEndings
     
     config |> shouldContainText ``Newtonsoft.Json``
+
+[<Test>]
+let ``#4485 does not warn about FSharp.Core redirects when the framework comes from Directory.Build.props``() =
+    let scenario = "i004485-fsharp-core-warning-inherited-framework"
+    let cleanup, output = paket "install" scenario
+    use __ = cleanup
+    let warnsAbout (project: string) =
+        output.Split('\n')
+        |> Array.exists (fun line -> line.Contains "without specifying \"redirects: force\"" && line.Contains project)
+
+    // the project that declares net48 itself is warned, so that the checks below can't pass
+    // because the text of the warning changed
+    Assert.IsTrue(warnsAbout "Framework.fsproj", output)
+    Assert.IsFalse(warnsAbout "Inherited.fsproj", output)
+    Assert.IsFalse(warnsAbout "Property.fsproj", output)

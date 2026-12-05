@@ -1,25 +1,53 @@
 System.IO.Directory.SetCurrentDirectory __SOURCE_DIRECTORY__
 
 
-#r @"packages/build/FAKE/tools/FakeLib.dll"
-#r "System.IO.Compression.FileSystem"
-#r "System.Xml.Linq"
+#load ".paket/load/net10.0/BuildScript/Fake.Core.Target.fsx"
+#load ".paket/load/net10.0/BuildScript/Fake.Core.ReleaseNotes.fsx"
+#load ".paket/load/net10.0/BuildScript/Fake.IO.FileSystem.fsx"
+#load ".paket/load/net10.0/BuildScript/Fake.DotNet.Cli.fsx"
+#load ".paket/load/net10.0/BuildScript/Fake.Tools.Git.fsx"
 
-open Fake
-open Fake.Git
-open Fake.ReleaseNotesHelper
-open Fake.UserInputHelper
 open System
-open System.IO
-open Fake.Testing.NUnit3
 open System.Security.Cryptography
 open System.Xml.Linq
+open Fake.Core
+open Fake.Core.TargetOperators
+open Fake.DotNet
+open Fake.IO
+open Fake.IO.FileSystemOperators
+open Fake.IO.Globbing.Operators
+open Fake.Tools
+
+// This script is run with `dotnet fsi`, so there is no FAKE.exe runner to parse the
+// command line for us. The runner used to turn `build.sh <Target> key=value ...` into
+// environment variables, which FAKE then reads back through the environment.
+// Do that translation here, before any value below reads a build parameter.
+let private commandLineArgs =
+    let all = System.Environment.GetCommandLineArgs()
+    if all.Length > 2 then all.[2..] else [||] // skip fsi.dll and build.fsx
+
+for arg in commandLineArgs do
+    match arg.IndexOf '=' with
+    | 0 -> failwithf "build.fsx got an argument with an empty parameter name: %s" arg
+    | i when i > 0 -> System.Environment.SetEnvironmentVariable(arg.Substring(0, i), arg.Substring(i + 1))
+    | _ -> ()
+
+// Outside of the FAKE runner the target module has no execution context of its own, so give it one.
+let private targetArgs =
+    match commandLineArgs |> Array.filter (fun a -> a.IndexOf '=' < 0) with
+    | [||] -> []
+    | [| target |] -> [ "--target"; target ]
+    | targets -> failwithf "build.fsx expects at most one target name, got: %s" (System.String.Join(" ", targets))
+
+Context.FakeExecutionContext.Create false "build.fsx" targetArgs
+|> Context.RuntimeContext.Fake
+|> Context.setExecutionContext
 
 // Information about the project are used
 //  - for version and project name in generated AssemblyInfo file
 //  - by the generated NuGet package
-//  - to run tests and to publish documentation on GitHub gh-pages
-//  - for documentation, you also need to edit info in "docs/tools/generate.fsx"
+//  - to run tests
+//  - for the documentation, the fsdocs parameters are in fsdocsArgs
 
 // The name of the project
 // (used by attributes in AssemblyInfo, name of a NuGet package and directory in 'src')
@@ -42,101 +70,107 @@ let tags = "nuget, bundler, F#"
 // File system information
 let solutionFile = "Paket.sln"
 
-// Pattern specifying assemblies to be tested using NUnit
-let testAssemblies = "tests/**/bin/Release/net461/*Tests*.dll"
-let integrationTestAssemblies = "integrationtests/Paket.IntegrationTests/bin/Release/net461/*Tests*.dll"
+let dotnetcliVersion = DotNet.getSDKVersionFromGlobalJson()
 
-// Git configuration (used for publishing documentation in gh-pages branch)
-// The profile where the project is posted
-let gitOwner = "fsprojects"
-let gitHome = "https://github.com/" + gitOwner
-
-// The name of the project on GitHub
-let gitName = "Paket"
-
-// The url for the raw files hosted
-let gitRaw = environVarOrDefault "gitRaw" "https://raw.github.com/fsprojects"
-
-let dotnetcliVersion = DotNetCli.GetDotNetSDKVersionFromGlobalJson()
-
-let mutable dotnetExePath = "dotnet"
+/// Applies the SDK installed by the InstallDotNetCore target to a dotnet invocation.
+let mutable dotnetCli : DotNet.Options -> DotNet.Options = id
 
 // --------------------------------------------------------------------------------------
 // END TODO: The rest of the file includes standard build steps
 // --------------------------------------------------------------------------------------
 
 let buildDir = "bin"
-let buildDirNet461 = buildDir @@ "net461"
-let buildDirNetCore = buildDir @@ "net9"
-let buildDirBootstrapper = "bin_bootstrapper"
-let buildDirBootstrapperNet461 = buildDirBootstrapper @@ "net461"
-let buildDirBootstrapperNetCore = buildDirBootstrapper @@ "net9"
+let buildDirNetCore = buildDir @@ "net10.0"
 let tempDir = "temp"
-let buildMergedDir = buildDir @@ "merged"
-let paketFile = buildMergedDir @@ "paket.exe"
+let buildLegacyStubDir = buildDir @@ "legacy-stub"
+let paketFile = buildLegacyStubDir @@ "paket.exe"
 
-Environment.CurrentDirectory <- __SOURCE_DIRECTORY__
-
-System.Net.ServicePointManager.SecurityProtocol <- unbox 192 ||| unbox 768 ||| unbox 3072 ||| unbox 48
+System.Environment.CurrentDirectory <- __SOURCE_DIRECTORY__
 
 // Read additional information from the release notes document
+let private releaseNotesLines = System.IO.File.ReadAllLines "RELEASE_NOTES.md"
+
+let private firstRelease =
+    releaseNotesLines
+    |> Array.tryFindIndex (fun line ->
+        line.StartsWith("#### ", StringComparison.Ordinal)
+        && line.Length > 5
+        && Char.IsDigit line.[5])
+    |> Option.defaultWith (fun () -> failwith "RELEASE_NOTES.md has no released version heading")
+
 let releaseNotesData =
-    File.ReadAllLines "RELEASE_NOTES.md"
-    |> parseAllReleaseNotes
+    releaseNotesLines.[firstRelease..]
+    |> ReleaseNotes.parseAll
 
 let release = List.head releaseNotesData
 
-let stable =
-    match releaseNotesData |> List.tryFind (fun r -> r.NugetVersion.Contains("-") |> not) with
-    | Some stable -> stable
-    | _ -> release
+/// The section of the release as it is written, for nuget.org, which shows the release notes as plain
+/// text: release.Notes drops the bullets of the items and the blank lines between the paragraphs
+let releaseNotesText =
+    releaseNotesLines.[firstRelease + 1 ..]
+    |> Array.takeWhile (fun line -> not (line.StartsWith("#### ", StringComparison.Ordinal)))
+    |> String.concat Environment.NewLine
+    |> fun text -> text.Trim()
 
+let DoNothing = ignore
 
-let runDotnet workingDir args =
-    let result =
-        ExecProcess (fun info ->
-            info.FileName <- dotnetExePath
-            info.WorkingDirectory <- workingDir
-            info.Arguments <- args) TimeSpan.MaxValue
-    if result <> 0 then
-        failwithf "dotnet %s failed" args
+/// FAKE 4's hasBuildParam semantics: an unset or empty variable counts as not set.
+let hasBuildParam name = Environment.environVarOrDefault name "" <> ""
 
-let testSuiteFilterFlakyTests = getEnvironmentVarAsBoolOrDefault "PAKET_TESTSUITE_FLAKYTESTS" false
+let testSuiteFilterFlakyTests = Environment.environVarAsBoolOrDefault "PAKET_TESTSUITE_FLAKYTESTS" false
 
-Target "InstallDotNetCore" (fun _ ->
-    dotnetExePath <- DotNetCli.InstallDotNetSDK dotnetcliVersion
-    Environment.SetEnvironmentVariable("DOTNET_EXE_PATH", dotnetExePath)
+let testCategoryFilter =
+    if testSuiteFilterFlakyTests then "TestCategory=Flaky" else "TestCategory!=Flaky"
+
+Target.create "InstallDotNetCore" (fun _ ->
+    // FAKE 6 would install into ~/.dotnet, and its lookup can also settle on a dotnet from PATH that
+    // lacks the runtimes the CI installs for the integration tests. Pin the root FAKE 4 used, which
+    // is the one .github/workflows/ci.yml feeds.
+    let installDir =
+        System.Environment.GetFolderPath System.Environment.SpecialFolder.LocalApplicationData
+        </> "dotnetcore"
+
+    dotnetCli <-
+        DotNet.install (fun c ->
+            { c with
+                Version = DotNet.CliVersion.Version dotnetcliVersion
+                CustomInstallDir = Some installDir })
+    // Read back by the integration tests, see integrationtests/Paket.IntegrationTests/TestHelper.fs
+    System.Environment.SetEnvironmentVariable("DOTNET_EXE_PATH", (dotnetCli (DotNet.Options.Create())).DotNetCliPath)
 )
 
 // --------------------------------------------------------------------------------------
 // Clean build results
 
-Target "Clean" (fun _ ->
+Target.create "Clean" (fun _ ->
     !! "src/**/bin"
     ++ "tests/**/bin"
     ++ buildDir
-    ++ buildDirNet461
     ++ buildDirNetCore
-    ++ buildDirBootstrapper
-    ++ buildDirBootstrapperNet461
-    ++ buildDirBootstrapperNetCore
     ++ tempDir
-    |> CleanDirs
+    |> Shell.cleanDirs
 
     !! "**/obj/**/*.nuspec"
-    |> DeleteFiles
+    |> File.deleteAll
 )
 
-Target "CleanDocs" (fun _ ->
-    CleanDirs ["docs/output"]
+Target.create "CleanDocs" (fun _ ->
+    Shell.cleanDirs ["docs/output"]
+    // fsdocs keeps the cracked projects there, whatever the --properties of the next run
+    Shell.deleteDir ".fsdocs"
 )
 
 // --------------------------------------------------------------------------------------
 // Build library & test project
 
-let releaseNotesProp releaseNotesLines =
+/// The text of a property value that MSBuild passes on as written: it would decode the %XX sequences,
+/// as in a `my%20repo` path, and expand $(...) and @(...), as in a `$(DefaultTargetFramework)`
+let escapeForMSBuild (text: string) =
+    text.Replace("%", "%25").Replace("$", "%24").Replace("@", "%40")
+
+let releaseNotesProp releaseNotes =
     let xn name = XName.Get(name)
-    let text = releaseNotesLines |> String.concat Environment.NewLine
+    let text = escapeForMSBuild releaseNotes
     let doc =
         XDocument(
             [ XComment("This document was automatically generated.") :> obj
@@ -147,539 +181,238 @@ let releaseNotesProp releaseNotesLines =
               ) :> obj ]
         )
 
-    let path = Path.GetTempFileName()
+    let path = System.IO.Path.GetTempFileName()
     doc.Save(path)
     path
 
-let releaseNotesPath = releaseNotesProp release.Notes
+let releaseNotesPath = releaseNotesProp releaseNotesText
 
 let packageProps = [
     sprintf "/p:Version=%s" release.NugetVersion
-    sprintf "/p:PackageReleaseNotesFile=\"%s\"" releaseNotesPath
+    sprintf "/p:PackageReleaseNotesFile=%s" releaseNotesPath
 ]
 
-Target "Build" (fun _ ->
-    DotNetCli.Build (fun c ->
+Target.create "Build" (fun _ ->
+    DotNet.build (fun c ->
         { c with
-            Project = solutionFile
-            ToolPath = dotnetExePath
-            AdditionalArgs = packageProps
-        })
+            Common = c.Common |> dotnetCli |> DotNet.Options.withAdditionalArgs packageProps
+        }) solutionFile
 )
 
-Target "Restore" (fun _ ->
-    DotNetCli.RunCommand (fun c ->
-        { c with
-            ToolPath = dotnetExePath
-        }) "tool restore"
+Target.create "Restore" (fun _ ->
+    let result = DotNet.exec dotnetCli "tool" "restore"
+    if not result.OK then failwith "dotnet tool restore failed"
 
-    DotNetCli.Restore (fun c ->
+    DotNet.restore (fun c ->
         { c with
-            Project = "Paket.sln"
-            ToolPath = dotnetExePath
-        })
+            Common = dotnetCli c.Common
+        }) "Paket.sln"
 )
 
-Target "Publish" (fun _ ->
-    let publishArgs =
-        [
-            "--no-build"
-        ] // since no build, we have to ensure that the build sets assemblyinfo correctly, especially because the publish output of this step
-          // is used in the ILRepack of the .net executable
+Target.create "Publish" (fun _ ->
+    // since no build, we have to ensure that the build sets assemblyinfo correctly, especially because the publish output of this step
+    // is the paket.exe stub that the old bootstrappers compare with the latest release
+    let publish project framework output =
+        DotNet.publish (fun c ->
+            { c with
+                Common = dotnetCli c.Common
+                Framework = Some framework
+                OutputPath = Some (Path.getFullName (Shell.pwd () </> output))
+                NoBuild = true
+            }) project
 
-    DotNetCli.Publish (fun c ->
-        { c with
-            Project = "src/Paket"
-            Framework = "net461"
-            Output = FullName (currentDirectory </> buildDirNet461)
-            ToolPath = dotnetExePath
-            AdditionalArgs = publishArgs
-        })
-
-    DotNetCli.Publish (fun c ->
-        { c with
-            Project = "src/Paket"
-            Framework = "net9"
-            Output = FullName (currentDirectory </> buildDirNetCore)
-            ToolPath = dotnetExePath
-            AdditionalArgs = publishArgs
-        })
-
-    DotNetCli.Publish (fun c ->
-        { c with
-            Project = "src/Paket.Bootstrapper"
-            Framework = "net461"
-            Output = FullName (currentDirectory </> buildDirBootstrapperNet461)
-            ToolPath = dotnetExePath
-            AdditionalArgs = publishArgs
-        })
-
-    DotNetCli.Publish (fun c ->
-        { c with
-            Project = "src/Paket.Bootstrapper"
-            Framework = "net9"
-            Output = FullName (currentDirectory </> buildDirBootstrapperNetCore)
-            ToolPath = dotnetExePath
-            AdditionalArgs = publishArgs
-        })
+    publish "src/Paket" "net10.0" buildDirNetCore
+    publish "src/Paket.LegacyStub" "net461" buildLegacyStubDir
 )
-"Clean" ==> "Build" ?=> "Publish"
+"Clean" ==> "Build" ?=> "Publish" |> ignore
 
 // --------------------------------------------------------------------------------------
 // Run the unit tests
 
-Target "RunTests" (fun _ ->
+Target.create "RunTests" (fun _ ->
 
-    let runTest fw proj tfm =
-        CreateDir (sprintf "tests_result/%s/%s" fw proj)
+    let runTest fw (projFile: string) tfm =
+        let proj = System.IO.Path.GetFileNameWithoutExtension projFile
+        Directory.create (sprintf "tests_result/%s/%s" fw proj)
 
-        let logFilePath = (sprintf "tests_result/%s/%s/TestResult.trx" fw proj) |> Path.GetFullPath
+        let logFilePath = (sprintf "tests_result/%s/%s/TestResult.trx" fw proj) |> Path.getFullName
 
-        DotNetCli.Test (fun c ->
+        DotNet.test (fun c ->
             { c with
-                Project = "tests/Paket.Tests/Paket.Tests.fsproj"
-                Framework = tfm
-                AdditionalArgs =
-                  [ "--filter"; (if testSuiteFilterFlakyTests then "TestCategory=Flaky" else "TestCategory!=Flaky")
-                    sprintf "--logger:trx;LogFileName=%s" logFilePath
-                    "--no-build"
-                    "-v"; "n"]
-                ToolPath = dotnetExePath
-            })
+                Common = { dotnetCli c.Common with Verbosity = Some DotNet.Verbosity.Normal }
+                Configuration = DotNet.BuildConfiguration.Release
+                Framework = Some tfm
+                Filter = Some testCategoryFilter
+                Logger = Some (sprintf "trx;LogFileName=%s" logFilePath)
+                NoBuild = true
+            }) projFile
 
-    runTest "net" "Paket.Tests" "net461"
-    runTest "netcore" "Paket.Tests" "netcoreapp3.0"
-
-    runTest "net" "Paket.Bootstrapper.Tests" "net461"
-    runTest "netcore" "Paket.Bootstrapper.Tests" "netcoreapp3.0"
+    runTest "netcore" "tests/Paket.Tests/Paket.Tests.fsproj" "net10.0"
 )
 
-Target "QuickTest" (fun _ ->
-    DotNetCli.Test (fun c ->
+Target.create "QuickTest" (fun _ ->
+    // This target builds the test assembly itself, so it has to inject the same version the Build
+    // target does: `Loading assembly metadata works` compares the version baked into Paket.Tests.dll
+    // with the one in RELEASE_NOTES.md.
+    DotNet.test (fun c ->
         { c with
-            Project = "tests/Paket.Tests/Paket.Tests.fsproj"
-            AdditionalArgs =
-              [ "--filter"; (if testSuiteFilterFlakyTests then "TestCategory=Flaky" else "TestCategory!=Flaky") ]
-            ToolPath = dotnetExePath
-        })
+            Common = c.Common |> dotnetCli |> DotNet.Options.withAdditionalArgs packageProps
+            Configuration = DotNet.BuildConfiguration.Release
+            Filter = Some testCategoryFilter
+        }) "tests/Paket.Tests/Paket.Tests.fsproj"
 )
-"Clean" ==> "QuickTest"
+"Clean" ==> "QuickTest" |> ignore
 
-Target "QuickIntegrationTests" (fun _ ->
-    DotNetCli.Test (fun c ->
+Target.create "QuickIntegrationTests" (fun _ ->
+    DotNet.test (fun c ->
         { c with
-            Project = "integrationtests/Paket.IntegrationTests/Paket.IntegrationTests.fsproj"
-            AdditionalArgs =
-              [ "--filter"; "TestCategory=scriptgen" ]
-            TimeOut = TimeSpan.FromMinutes 40.
-            ToolPath = dotnetExePath
-        })
+            Common = { dotnetCli c.Common with Timeout = Some (TimeSpan.FromMinutes 40.) }
+            Configuration = DotNet.BuildConfiguration.Release
+            Filter = Some "TestCategory=scriptgen"
+        }) "integrationtests/Paket.IntegrationTests/Paket.IntegrationTests.fsproj"
 )
-"Clean" ==> "Publish" ==> "QuickIntegrationTests"
+"Clean" ==> "Publish" ==> "QuickIntegrationTests" |> ignore
 
 
 // --------------------------------------------------------------------------------------
 // Build a NuGet package
 
-Target "MergePaketTool" (fun _ ->
-    CreateDir buildMergedDir
-    let inBuildDirNet461 (file: string) = buildDirNet461 @@ file
-
-    // syntax for ilrepack requires the 'primary' assembly to be the first positional argument, so we enforce that by not making
-    // paket.exe part of the ordered 'component' libraries
-    let primaryExe = inBuildDirNet461 "paket.exe"
-
-    let mergeLibs =
-        [
-            "Argu.dll"
-            "Chessie.dll"
-            "Fake.Core.ReleaseNotes.dll"
-            "FSharp.Core.dll"
-            "Mono.Cecil.dll"
-            "Newtonsoft.Json.dll"
-            "NuGet.Common.dll"
-            "NuGet.Configuration.dll"
-            "NuGet.Frameworks.dll"
-            "NuGet.Packaging.dll"
-            "NuGet.Versioning.dll"
-            "Paket.Core.dll"
-            "System.Buffers.dll"
-            "System.Configuration.ConfigurationManager.dll"
-            "System.Memory.dll"
-            "System.Net.Http.WinHttpHandler.dll"
-            "System.Numerics.Vectors.dll"
-            "System.Runtime.CompilerServices.Unsafe.dll"
-            "System.Security.Cryptography.Cng.dll"
-            "System.Security.Cryptography.Pkcs.dll"
-            "System.Threading.Tasks.Extensions.dll"
-        ]
-        |> List.map inBuildDirNet461
-        |> separated " "
-
-    let result =
-        ExecProcess (fun info ->
-            info.FileName <- currentDirectory </> "packages" </> "build" </> "ILRepack" </> "tools" </> "ILRepack.exe"
-            info.Arguments <- sprintf "/copyattrs /lib:%s /ver:%s /out:%s %s %s" buildDirNet461 release.AssemblyVersion paketFile primaryExe mergeLibs
-            ) (TimeSpan.FromMinutes 5.)
-
-    if result <> 0 then failwithf "Error during ILRepack execution."
-)
-"Publish" ==> "MergePaketTool"
-
-Target "RunIntegrationTestsNet" (fun _ ->
-    CreateDir "tests_result/net/Paket.IntegrationTests"
+Target.create "RunIntegrationTestsNetCore" (fun _ ->
+    Directory.create "tests_result/netcore/Paket.IntegrationTests"
 
     // improves the speed of the test-suite by disabling the runtime resolution.
     System.Environment.SetEnvironmentVariable("PAKET_DISABLE_RUNTIME_RESOLUTION", "true")
 
-    DotNetCli.Test (fun c ->
+    DotNet.test (fun c ->
         { c with
-            Project = "integrationtests/Paket.IntegrationTests/Paket.IntegrationTests.fsproj"
-            Framework = "net461"
-            AdditionalArgs =
-              [ "--filter"; (if testSuiteFilterFlakyTests then "TestCategory=Flaky" else "TestCategory!=Flaky")
-                sprintf "--logger:trx;LogFileName=%s" ("tests_result/net/Paket.IntegrationTests/TestResult.trx" |> Path.GetFullPath) ]
-            TimeOut = TimeSpan.FromMinutes 60.
-            ToolPath = dotnetExePath
-        })
-
+            // Normal verbosity reports every test as it finishes. Without it only failures are
+            // printed, and a run that hangs leaves no trace of which test never returned -- the
+            // timeout kills the run before the trx is written.
+            // The suite takes a few minutes when it is healthy, so 30 minutes is already a wide
+            // margin, and a hung run gives its diagnosis back twice as fast.
+            Common =
+                { dotnetCli c.Common with
+                    Timeout = Some (TimeSpan.FromMinutes 30.)
+                    Verbosity = Some DotNet.Verbosity.Normal }
+            Configuration = DotNet.BuildConfiguration.Release
+            Framework = Some "net10.0"
+            Filter = Some testCategoryFilter
+            Logger = Some (sprintf "trx;LogFileName=%s" ("tests_result/netcore/Paket.IntegrationTests/TestResult.trx" |> Path.getFullName))
+        }) "integrationtests/Paket.IntegrationTests/Paket.IntegrationTests.fsproj"
 )
-"Clean" ==> "Publish" ==> "RunIntegrationTestsNet"
+"Clean" ==> "Publish" ==> "RunIntegrationTestsNetCore" |> ignore
 
-
-Target "RunIntegrationTestsNetCore" (fun _ ->
-    CreateDir "tests_result/netcore/Paket.IntegrationTests"
-
-    // improves the speed of the test-suite by disabling the runtime resolution.
-    System.Environment.SetEnvironmentVariable("PAKET_DISABLE_RUNTIME_RESOLUTION", "true")
-    DotNetCli.Test (fun c ->
-        { c with
-            Project = "integrationtests/Paket.IntegrationTests/Paket.IntegrationTests.fsproj"
-            Framework = "net9"
-            AdditionalArgs =
-              [ "--filter"; (if testSuiteFilterFlakyTests then "TestCategory=Flaky" else "TestCategory!=Flaky")
-                sprintf "--logger:trx;LogFileName=%s" ("tests_result/netcore/Paket.IntegrationTests/TestResult.trx" |> Path.GetFullPath) ]
-            TimeOut = TimeSpan.FromMinutes 60.
-            ToolPath = dotnetExePath
-        })
-)
-"Clean" ==> "Publish" ==> "RunIntegrationTestsNetCore"
-
-let pfx = "code-sign.pfx"
-let mutable isUnsignedAllowed = true
-Target "EnsurePackageSigned" (fun _ -> isUnsignedAllowed <- false)
-
-Target "SignAssemblies" (fun _ ->
-    // if not <| fileExists pfx then
-    //     if isUnsignedAllowed then ()
-    //     else failwithf "%s not found, can't sign assemblies" pfx
-    // else
-
-    // let filesToSign =
-    //     !! "bin/**/*.exe"
-    //     ++ "bin/**/Paket.Core.dll"
-    //     ++ "bin_bootstrapper/**/*.exe"
-    //     |> Seq.cache
-
-    // if Seq.length filesToSign < 3 then failwith "Didn't find files to sign"
-
-    // match getBuildParam "cert-pw" with
-    // | pw when not (String.IsNullOrWhiteSpace pw) ->
-    //     filesToSign
-    //         |> Seq.iter (fun executable ->
-    //             let signtool = currentDirectory @@ "tools" @@ "SignTool" @@ "signtool.exe"
-    //             let args = sprintf "sign /f %s /p \"%s\" /t http://timestamp.comodoca.com/authenticode %s" pfx pw executable
-    //             let result =
-    //                 ExecProcess (fun info ->
-    //                     info.FileName <- signtool
-    //                     info.Arguments <- args) System.TimeSpan.MaxValue
-    //             if result <> 0 then failwithf "Error during signing %s with %s" executable pfx)
-    // | _ -> failwith "PW for cert missing"
-    ()
-)
-
-Target "CalculateDownloadHash" (fun _ ->
-    use stream = File.OpenRead(paketFile)
-    use sha = new SHA256Managed()
-    let checksum = sha.ComputeHash(stream)
+Target.create "CalculateDownloadHash" (fun _ ->
+    use stream = System.IO.File.OpenRead(paketFile)
+    let checksum = SHA256.HashData(stream)
     let hash = BitConverter.ToString(checksum).Replace("-", String.Empty)
-    File.WriteAllText(buildMergedDir @@ "paket-sha256.txt", sprintf "%s paket.exe" hash)
+    File.writeString false (buildLegacyStubDir @@ "paket-sha256.txt") (sprintf "%s paket.exe" hash)
 )
 
-Target "AddIconToExe" (fun _ ->
-    // add icon to paket.exe
-    // workaround https://github.com/dotnet/fsharp/issues/1172
-    let paketExeIcon = "src" @@ "Paket" @@ "paket.ico"
+Target.create "NuGet" (fun _ ->
+    let pack project args =
+        DotNet.pack (fun c ->
+            { c with
+                Common = c.Common |> dotnetCli |> DotNet.Options.withAdditionalArgs args
+                OutputPath = Some tempDir
+            }) project
 
-    // use resourcehacker to add the icon
-    let rhPath = "paket-files" @@ "build" @@ "enricosada" @@ "add_icon_to_exe" @@ "rh" @@ "ResourceHacker.exe"
-    let args = sprintf """-open "%s" -save "%s" -action addskip -res "%s" -mask ICONGROUP,MAINICON,""" paketFile paketFile paketExeIcon
-
-    let result =
-        ExecProcess (fun info ->
-            info.FileName <- rhPath
-            info.Arguments <- args) (TimeSpan.FromMinutes 1.)
-    if result <> 0 then failwithf "Error during adding icon %s to %s with %s %s" paketExeIcon paketFile rhPath args
-)
-
-Target "NuGet" (fun _ ->
-    DotNetCli.Pack (fun c ->
-        { c with
-            Project = "src/Paket.Core/Paket.Core.fsproj"
-            OutputPath = tempDir
-            AdditionalArgs = packageProps
-            ToolPath = dotnetExePath
-        })
-
-    DotNetCli.Pack (fun c ->
-        { c with
-            Project = "src/Paket/Paket.fsproj"
-            OutputPath = tempDir
-            AdditionalArgs = packageProps @ [ "/p:PackAsTool=true" ]
-            ToolPath = dotnetExePath
-        })
-    DotNetCli.Pack (fun c ->
-        { c with
-            Project = "src/Paket.Bootstrapper/Paket.Bootstrapper.csproj"
-            OutputPath = tempDir
-            AdditionalArgs = packageProps @ [ "/p:PackAsTool=true" ]
-            ToolPath = dotnetExePath
-        })
-    DotNetCli.Pack (fun c ->
-        { c with
-            Project = "src/FSharp.DependencyManager.Paket/FSharp.DependencyManager.Paket.fsproj"
-            OutputPath = tempDir
-            AdditionalArgs = packageProps
-            ToolPath = dotnetExePath
-        })
-)
-
-Target "PublishNuGet" (fun _ ->
-    if hasBuildParam "PublishBootstrapper" |> not then
-        !! (tempDir </> "*bootstrapper*")
-        |> Seq.iter File.Delete
-
-    Paket.Push (fun p ->
-        { p with
-            ToolPath = "bin/merged/paket.exe"
-            ApiKey = getBuildParam "NugetKey"
-            WorkingDir = tempDir })
+    pack "src/Paket.Core/Paket.Core.fsproj" packageProps
+    pack "src/Paket/Paket.fsproj" (packageProps @ [ "/p:PackAsTool=true" ])
+    pack "src/FSharp.DependencyManager.Paket/FSharp.DependencyManager.Paket.fsproj" packageProps
 )
 
 
 // --------------------------------------------------------------------------------------
 // Generate the documentation
 
-let disableDocs = false // https://github.com/fsprojects/FSharp.Formatting/issues/461
+let fsdocsArgs () =
+    [ "--input"; "docs/content"
+      "--projects"; "src/Paket.Core/Paket.Core.fsproj"
+      // the API reference reads the Paket.Core.dll of the Build target, and the site has no use for
+      // the llms.txt files and the Markdown copies of the pages
+      "--properties"; "Configuration=Release"; "FsDocsGenerateLlmsTxt=false"
+      "--sourcefolder"; __SOURCE_DIRECTORY__
+      // the source links of the API reference follow the lines of the built commit, or of master out of
+      // a git repository, e.g. in the source archive of a release
+      "--sourcerepo"; "https://github.com/fsprojects/Paket/tree/" + (try Git.Information.getCurrentSHA1 "" with _ -> "master")
+      "--parameters"
+      "root"; "https://fsprojects.github.io/Paket/"
+      "fsdocs-collection-name"; "Paket"
+      "fsdocs-logo-src"; "img/logo.png"
+      "fsdocs-favicon-src"; "img/logo.png"
+      "fsdocs-logo-link"; "https://fsprojects.github.io/Paket/"
+      "fsdocs-repository-link"; "https://github.com/fsprojects/Paket" ]
 
-let fakePath = __SOURCE_DIRECTORY__ @@ "packages" @@ "build" @@ "FAKE" @@ "tools" @@ "FAKE.exe"
-let fakeStartInfo fsiargs script workingDirectory args environmentVars =
-    (fun (info: System.Diagnostics.ProcessStartInfo) ->
-        info.FileName <- fakePath
-        info.Arguments <- sprintf "%s --fsiargs %s -d:FAKE \"%s\"" args fsiargs script
-        info.WorkingDirectory <- workingDirectory
-        let setVar k v =
-            info.EnvironmentVariables.[k] <- v
-        for (k, v) in environmentVars do
-            setVar k v
-        setVar "MSBuild" msBuildExe
-        setVar "GIT" Git.CommandHelper.gitPath
-        setVar "FSI" fsiPath)
+let fsdocs command args =
+    let result = DotNet.exec dotnetCli "fsdocs" (Args.toWindowsCommandLine (command :: args))
+    if not result.OK then failwithf "fsdocs %s failed" command
 
+Target.create "GenerateHelp" (fun _ ->
+    File.delete "docs/content/release-notes.md"
+    Shell.copyFile "docs/content/" "RELEASE_NOTES.md"
+    Shell.rename "docs/content/release-notes.md" "docs/content/RELEASE_NOTES.md"
 
-/// Run the given startinfo by printing the output (live)
-let executeWithOutput configStartInfo =
-    let exitCode =
-        ExecProcessWithLambdas
-            configStartInfo
-            TimeSpan.MaxValue false ignore ignore
-    System.Threading.Thread.Sleep 1000
-    exitCode
+    File.delete "docs/content/license.md"
+    Shell.copyFile "docs/content/" "LICENSE.txt"
+    Shell.rename "docs/content/license.md" "docs/content/LICENSE.txt"
 
-/// Run the given startinfo by redirecting the output (live)
-let executeWithRedirect errorF messageF configStartInfo =
-    let exitCode =
-        ExecProcessWithLambdas
-            configStartInfo
-            TimeSpan.MaxValue true errorF messageF
-    System.Threading.Thread.Sleep 1000
-    exitCode
+    !! "completion/*.*.md"
+    |> Seq.iter (fun f ->
+        Shell.copyFile ("docs/content" </> (System.IO.Path.GetFileName f).Replace("README", "shell-completion")) f)
 
-/// Helper to fail when the exitcode is <> 0
-let executeHelper executer fail traceMsg failMessage configStartInfo =
-    trace traceMsg
-    let exit = executer configStartInfo
-    if exit <> 0 then
-        if fail then
-            failwith failMessage
-        else
-            traceImportant failMessage
-    else
-        traceImportant "Succeeded"
-    ()
+    // the pages of commands removed since a previous run, the two others are written by hand
+    !! "docs/content/paket-*.md"
+    -- "docs/content/paket-folder.md"
+    -- "docs/content/paket-and-dotnet-cli.md"
+    |> File.deleteAll
 
-let execute = executeHelper executeWithOutput
-
-Target "GenerateReferenceDocs" (fun _ ->
-    if disableDocs then () else
-    let args = ["--define:RELEASE"; "--define:REFERENCE"]
-    let argLine = System.String.Join(" ", args)
-    execute
-      true
-      (sprintf "Building reference documentation, this could take some time, please wait...")
-      "generating reference documentation failed"
-      (fakeStartInfo argLine "generate.fsx" "docs/tools" "" [])
+    let result = DotNet.exec dotnetCli "fsi" "docs/tools/generate-commands.fsx"
+    if not result.OK then failwith "generating the command pages failed"
 )
 
+Target.create "GenerateDocs" (fun _ ->
+    // --strict: without it, fsdocs skips a project or a page it fails to generate and still succeeds
+    fsdocs "build" ([ "--output"; "docs/output"; "--clean"; "--strict" ] @ fsdocsArgs ())
+    // fsdocs copies the other files of its input and of its default content: the files of the REPL
+    // sample of docs/content and these files of fsdocs don't belong on the site
+    [ "docs/output/paket.dependencies"
+      "docs/output/paket.lock"
+      "docs/output/NuGet.config"
+      "docs/output/content/img/github-pages-settings.png" ]
+    |> File.deleteAll
 
-
-
-let generateHelp' commands fail debug =
-    // remove FSharp.Compiler.Service.MSBuild.v12.dll
-    // otherwise FCS thinks  it should use msbuild, which leads to insanity
-    !! "packages/**/FSharp.Compiler.Service.MSBuild.*.dll"
-    |> DeleteFiles
-
-    let args =
-        [ if not debug then yield "--define:RELEASE"
-          if commands then yield "--define:COMMANDS"
-          yield "--define:HELP"]
-    let argLine = System.String.Join(" ", args)
-    execute
-      fail
-      (sprintf "Building documentation (%A), this could take some time, please wait..." commands)
-      "generating documentation failed"
-      (fakeStartInfo argLine "generate.fsx" "docs/tools" "" [])
-
-    CleanDir "docs/output/commands"
-
-let generateHelp commands fail =
-    generateHelp' commands fail false
-
-Target "GenerateHelp" (fun _ ->
-    if disableDocs then () else
-    DeleteFile "docs/content/release-notes.md"
-    CopyFile "docs/content/" "RELEASE_NOTES.md"
-    Rename "docs/content/release-notes.md" "docs/content/RELEASE_NOTES.md"
-
-    DeleteFile "docs/content/license.md"
-    CopyFile "docs/content/" "LICENSE.txt"
-    Rename "docs/content/license.md" "docs/content/LICENSE.txt"
-
-    generateHelp true true
+    // The paket highlighter of FSharp.Formatting matches a comment with //\s.*?(?:\r|\n|$), line break
+    // included, and drops that line break: put it back, but at the end of a code block. fsdocs joins the
+    // lines of a code block with Environment.NewLine, so on Windows the match stops at the \r and the \n
+    // is still there.
+    if Environment.NewLine = "\n" then
+        let paketBlock = System.Text.RegularExpressions.Regex("<code lang=\"paket\">.*?</code>", System.Text.RegularExpressions.RegexOptions.Singleline)
+        let paketComment = System.Text.RegularExpressions.Regex("(<span class=\"c\">//[^<]*</span>)(?!</code>)")
+        !! "docs/output/**/*.html"
+        |> Seq.iter (fun file ->
+            let html = System.IO.File.ReadAllText file
+            let fixedHtml = paketBlock.Replace(html, fun block -> paketComment.Replace(block.Value, "$1\n"))
+            if fixedHtml <> html then System.IO.File.WriteAllText(file, fixedHtml))
 )
 
-Target "GenerateHelpDebug" (fun _ ->
-    if disableDocs then () else
-    DeleteFile "docs/content/release-notes.md"
-    CopyFile "docs/content/" "RELEASE_NOTES.md"
-    Rename "docs/content/release-notes.md" "docs/content/RELEASE_NOTES.md"
-
-    DeleteFile "docs/content/license.md"
-    CopyFile "docs/content/" "LICENSE.txt"
-    Rename "docs/content/license.md" "docs/content/LICENSE.txt"
-
-    generateHelp' true true true
+Target.create "KeepRunning" (fun _ ->
+    // in tmp/watch: watch serves the site on localhost and writes its links that way. Clean it, or the
+    // pages of the commands removed since the last preview stay
+    Shell.cleanDir "tmp/watch"
+    fsdocs "watch" (fsdocsArgs ())
 )
-
-Target "KeepRunning" (fun _ ->
-    use watcher = !! "docs/content/**/*.*" |> WatchChanges (fun changes ->
-         generateHelp false false
-    )
-
-    traceImportant "Waiting for help edits. Press any key to stop."
-
-    System.Console.ReadKey() |> ignore
-
-    watcher.Dispose()
-)
-
-Target "GenerateDocs" DoNothing
-
-// --------------------------------------------------------------------------------------
-// Release Scripts
-
-Target "ReleaseDocs" (fun _ ->
-    if disableDocs then () else
-    let tempDocsDir = "temp/gh-pages"
-    CleanDir tempDocsDir
-    Repository.cloneSingleBranch "" "git@github.com:fsprojects/Paket.git" "gh-pages" tempDocsDir
-
-    Git.CommandHelper.runSimpleGitCommand tempDocsDir "rm . -f -r" |> ignore
-    CopyRecursive "docs/output" tempDocsDir true |> tracefn "%A"
-
-    File.WriteAllText("temp/gh-pages/latest",sprintf "https://github.com/fsprojects/Paket/releases/download/%s/paket.exe" release.NugetVersion)
-    File.WriteAllText("temp/gh-pages/stable",sprintf "https://github.com/fsprojects/Paket/releases/download/%s/paket.exe" stable.NugetVersion)
-
-    StageAll tempDocsDir
-    Git.Commit.Commit tempDocsDir (sprintf "Update generated documentation for version %s" release.NugetVersion)
-    Branches.push tempDocsDir
-)
-
-#load "paket-files/build/fsharp/FAKE/modules/Octokit/Octokit.fsx"
-open Octokit
-
-Target "ReleaseGitHub" (fun _ ->
-    let user =
-        match getBuildParam "github_user" with
-        | s when not (String.IsNullOrWhiteSpace s) -> s
-        | _ ->
-            eprintfn "Please update your release script to set 'github_user'!"
-            match getBuildParam "github-user" with
-            | s when not (String.IsNullOrWhiteSpace s) -> s
-            | _ -> getUserInput "Username: "
-    let pw =
-        match getBuildParam "github_password" with
-        | s when not (String.IsNullOrWhiteSpace s) -> s
-        | _ ->
-            eprintfn "Please update your release script to set 'github_password'!"
-            match getBuildParam "github_pw", getBuildParam "github-pw" with
-            | s, _ | _, s when not (String.IsNullOrWhiteSpace s) -> s
-            | _ -> getUserPassword "Password: "
-    let remote =
-        Git.CommandHelper.getGitResult "" "remote -v"
-        |> Seq.filter (fun (s: string) -> s.EndsWith("(push)"))
-        |> Seq.tryFind (fun (s: string) -> s.Contains(gitOwner + "/" + gitName))
-        |> function None -> gitHome + "/" + gitName | Some (s: string) -> s.Split().[0]
-
-    StageAll ""
-    Git.Commit.Commit "" (sprintf "Bump version to %s" release.NugetVersion)
-    Branches.pushBranch "" remote (Information.getBranchName "")
-
-    Branches.tag "" release.NugetVersion
-    Branches.pushTag "" remote release.NugetVersion
-
-    tracefn "Creating gihub release"
-
-    // release on github
-    createClient user pw
-    |> createDraft gitOwner gitName release.NugetVersion (release.SemVer.PreRelease <> None) release.Notes
-    |> uploadFile "./bin/merged/paket.exe"
-    |> uploadFile "./bin/merged/paket-sha256.txt"
-    |> uploadFile "./src/FSharp.DependencyManager.Paket/bin/Release/netstandard2.0/FSharp.DependencyManager.Paket.dll"
-    |> uploadFile "./bin_bootstrapper/net461/paket.bootstrapper.exe"
-    |> uploadFile ".paket/paket.targets"
-    |> uploadFile ".paket/Paket.Restore.targets"
-    |> uploadFile (tempDir </> sprintf "Paket.%s.nupkg" (release.NugetVersion))
-    |> uploadFile (tempDir </> sprintf "FSharp.DependencyManager.Paket.%s.nupkg" (release.NugetVersion))
-    |> releaseDraft
-    |> Async.RunSynchronously
-)
-
-
-Target "Release" DoNothing
-Target "BuildPackage" DoNothing
+Target.create "BuildPackage" DoNothing
 // --------------------------------------------------------------------------------------
 // Run all targets by default. Invoke 'build <Target>' to override
 
 let hasBuildParams buildParams =
     buildParams
-    |> List.map hasBuildParam
-    |> List.exists id
+    |> List.exists hasBuildParam
 let unlessBuildParams buildParams =
     not (hasBuildParams buildParams)
 
-Target "All" DoNothing
+Target.create "All" DoNothing
 
 "Clean"
   ==> "InstallDotNetCore"
@@ -687,45 +420,34 @@ Target "All" DoNothing
   ==> "Build"
   ==> "Publish"
   =?> ("RunTests", unlessBuildParams [ "SkipTests"; "SkipUnitTests" ])
-  =?> ("GenerateReferenceDocs",isLocalBuild && not isMono && not (hasBuildParam "SkipDocs"))
-  =?> ("GenerateDocs",isLocalBuild && not isMono && not (hasBuildParam "SkipDocs"))
+  =?> ("GenerateDocs",BuildServer.isLocalBuild && not (hasBuildParam "SkipDocs"))
   ==> "All"
-  =?> ("ReleaseDocs",isLocalBuild && not isMono && not (hasBuildParam "SkipDocs"))
+  |> ignore
 
 "All"
-  ==> "MergePaketTool"
-  =?> ("AddIconToExe", not isMono)
-  =?> ("RunIntegrationTestsNet", unlessBuildParams [ "SkipTests"; "SkipIntegrationTests"; "SkipIntegrationTestsNet" ] )
   =?> ("RunIntegrationTestsNetCore", unlessBuildParams [ "SkipTests"; "SkipIntegrationTests"; "SkipIntegrationTestsNetCore" ] )
-  ==> "SignAssemblies"
   ==> "CalculateDownloadHash"
   =?> ("NuGet", unlessBuildParams [ "SkipNuGet" ])
   ==> "BuildPackage"
-
-"EnsurePackageSigned"
-  ?=> "SignAssemblies"
+  |> ignore
 
 
-"CleanDocs"
+// generate-commands.fsx reads the paket.dll of the Publish output
+"Publish"
   ==> "GenerateHelp"
-  ==> "GenerateReferenceDocs"
-  ==> "GenerateDocs"
+  |> ignore
 
+"GenerateHelp"
+  ==> "GenerateDocs"
+  |> ignore
+
+// a dependency of GenerateDocs only, so that KeepRunning leaves the generated site
 "CleanDocs"
-  ==> "GenerateHelpDebug"
+  ==> "GenerateDocs"
+  |> ignore
 
 "GenerateHelp"
   ==> "KeepRunning"
+  |> ignore
 
-"BuildPackage"
-  ==> "PublishNuGet"
-
-"ReleaseGitHub"
-  ==> "ReleaseDocs"
-  ==> "PublishNuGet"
-  ==> "Release"
-
-"EnsurePackageSigned"
-  ==> "Release"
-
-RunTargetOrDefault "All"
+Target.runOrDefaultWithArguments "All"

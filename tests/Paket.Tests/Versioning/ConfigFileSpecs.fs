@@ -7,10 +7,6 @@ open NUnit.Framework
 open System.Xml
 open FsUnit
 
-#if TESTSUITE_RUNS_ON_DOTNETCORE
-open System.Runtime.InteropServices
-#endif
-
 #nowarn "25"
 
 let sampleDoc() =
@@ -23,11 +19,6 @@ let sampleDoc() =
 
 [<Test>]
 let ``get username, password, and auth type from node``() = 
-
-#if TESTSUITE_RUNS_ON_DOTNETCORE
-    if not(RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) then
-        Assert.Ignore("Encrypt use ProtectedData.Protect that is supported only on windows")
-#endif
 
     let doc = sampleDoc()
     let node = doc.CreateElement("credential")
@@ -45,11 +36,6 @@ let ``get username, password, and auth type from node``() =
 
 [<Test>]
 let ``get username and password from node without auth type``() = 
-
-#if TESTSUITE_RUNS_ON_DOTNETCORE
-    if not(RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) then
-        Assert.Ignore("Encrypt use ProtectedData.Protect that is supported only on windows")
-#endif
 
     let doc = sampleDoc()
     let node = doc.CreateElement("credential")
@@ -81,6 +67,21 @@ let ``get source nodes``() =
     nodes.Length |> shouldEqual 1
     nodes.Head.Attributes.["source"].Value |> shouldEqual  "goodnode"
 
+[<Test>]
+let ``get source nodes ignores trailing slash mismatch``() = 
+    let doc = sampleDoc()
+    let node = doc.CreateElement("credential")
+    node.SetAttribute("source", "https://example.com/feed")
+    doc.DocumentElement.AppendChild(node) |> ignore
+
+    // stored source has no trailing slash, lookup source has one (and vice versa)
+    let nodesWithSlash = getSourceNodes doc "https://example.com/feed/" "credential"
+    let nodesWithoutSlash = getSourceNodes doc "https://example.com/feed" "credential"
+
+    // Assert
+    nodesWithSlash.Length |> shouldEqual 1
+    nodesWithoutSlash.Length |> shouldEqual 1
+
    
 [<Test>]
 let ``get token from node``() = 
@@ -90,3 +91,19 @@ let ``get token from node``() =
    let (Token token) = getAuthFromNode node
 
    token |> shouldEqual "demotoken"
+
+[<Test>]
+let ``get source nodes ignores www prefix mismatch for nuget.org``() =
+    let doc = sampleDoc()
+    let node = doc.CreateElement("credential")
+    node.SetAttribute("source", "https://www.nuget.org")
+    doc.DocumentElement.AppendChild(node) |> ignore
+
+    // a token stored for https://www.nuget.org (as documented via `paket config add-token`)
+    // should be found when looking up the default push URL https://nuget.org (no www)
+    // and vice versa. See https://github.com/fsprojects/Paket/issues/3843
+    let nodesWithoutWww = getSourceNodes doc "https://nuget.org" "credential"
+    let nodesWithWww = getSourceNodes doc "https://www.nuget.org" "credential"
+
+    nodesWithoutWww.Length |> shouldEqual 1
+    nodesWithWww.Length |> shouldEqual 1

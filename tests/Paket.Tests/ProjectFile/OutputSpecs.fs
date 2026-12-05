@@ -177,6 +177,89 @@ let ``should maintain order when updating project file items`` () =
     CollectionAssert.AreEqual(expected, actual)
 
 [<Test>]
+let ``should not fail on Compile Remove entry without Include or Update attribute`` () =
+    ensureDir ()
+    let projFile = ProjectFile.TryLoad("./ProjectFile/TestData/CompileRemoveOnly.csprojtest").Value
+    let cache = PackProcessCache.empty
+    projFile.GetCompileItems false cache
+    |> Seq.toList
+    |> shouldEqual []
+
+/// The file names of the compile items, in their order, of an SDK project with these files and this content
+let private compileItemFileNames (files : string list) (projectContent : string) =
+    withTempDir (fun root ->
+        for file in files do
+            let path = System.IO.Path.Combine(root, file)
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName path) |> ignore
+            System.IO.File.WriteAllText(path, "")
+        let projectPath = System.IO.Path.Combine(root, "Project.csproj")
+        System.IO.File.WriteAllText(projectPath, sprintf "<Project Sdk=\"Microsoft.NET.Sdk\">%s\n</Project>" projectContent)
+        ProjectFile.LoadFromFile(projectPath).GetCompileItems false PackProcessCache.empty
+        |> Seq.map (fun item -> System.IO.Path.GetFileName item.SourceFile)
+        |> Seq.toList)
+
+[<Test>]
+let ``should leave out the files that a Compile Remove entry names after their Include`` () =
+    compileItemFileNames [ "A.cs"; "sub/B.cs"; "sub/Secret.cs" ] """
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="sub/*.cs" />
+    <Compile Remove="sub\secret.cs;Other.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "A.cs"; "B.cs" ]
+
+[<Test>]
+let ``should keep the files of a Compile Remove entry before their Include`` () =
+    compileItemFileNames [ "A.cs" ] """
+  <ItemGroup>
+    <Compile Remove="A.cs" />
+    <Compile Include="A.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "A.cs" ]
+
+[<Test>]
+let ``should not expand the wildcards of a Compile Remove entry, unlike MSBuild`` () =
+    compileItemFileNames [ "A.cs" ] """
+  <ItemGroup>
+    <Compile Include="A.cs" />
+    <Compile Remove="*.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "A.cs" ]
+
+[<Test>]
+let ``should list the file of a Compile Update entry`` () =
+    compileItemFileNames [ "A.cs" ] """
+  <ItemGroup>
+    <Compile Update="A.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "A.cs" ]
+
+[<Test>]
+let ``should list the compile items in the order of the project file`` () =
+    compileItemFileNames [ "A.cs"; "B.cs"; "C.cs" ] """
+  <ItemGroup>
+    <Compile Include="C.cs" />
+    <Compile Include="A.cs" />
+    <Compile Include="B.cs" />
+    <Compile Remove="A.cs" />
+    <Compile Include="A.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "C.cs"; "B.cs"; "A.cs" ]
+
+[<Test>]
+let ``should skip the Compile entries without Include, Update or Remove attribute`` () =
+    compileItemFileNames [ "A.cs" ] """
+  <ItemDefinitionGroup>
+    <Compile>
+      <Generated>false</Generated>
+    </Compile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <Compile Include="A.cs" />
+  </ItemGroup>"""
+    |> shouldEqual [ "A.cs" ]
+
+[<Test>]
 let ``should remove missing files that exist in the project`` () = 
     ensureDir ()
     
@@ -212,3 +295,75 @@ let ``should remove missing files that exist in the project`` () =
          "ProviderEntryPoint.fs"
         ]
     CollectionAssert.AreEqual(expected, actual)
+
+let private sdkProject (properties:string) =
+    let content =
+        sprintf """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    %s
+  </PropertyGroup>
+</Project>""" properties
+    ProjectFile.LoadFromString("Project.csproj", content)
+
+// paket pack looks for the output folder of each target profile of a build of the project
+let private outputDirectoriesOfSdkProject (properties:string) =
+    let projectFile = sdkProject properties
+    projectFile.GetBuildTargetProfiles "Debug" ""
+    |> List.map (fun profile -> projectFile.GetOutputDirectory "Debug" "" (Some profile))
+
+[<TestCase("TargetFramework", "net8.0-windows")>]
+[<TestCase("TargetFrameworks", "net472;net8.0-windows")>]
+[<TestCase("TargetFrameworks", "net472;net11.0-windows")>]
+[<TestCase("TargetFrameworks", "net8.0-windows10.0.19041")>]
+[<TestCase("TargetFrameworks", "NET472;net11.0")>]
+let ``should detect output path of each target framework of a netsdk project as the SDK names it`` (property:string) (frameworks:string) =
+    outputDirectoriesOfSdkProject (sprintf "<%s>%s</%s>" property frameworks property)
+    |> shouldEqual [ for framework in frameworks.Split ';' -> System.IO.Path.Combine("bin", "Debug", framework.ToLowerInvariant()) |> normalizePath ]
+
+[<TestCase("")>]
+[<TestCase("$(UndefinedTargetFramework)")>]
+let ``should detect output path of each target framework of a netsdk project that clears TargetFramework`` (targetFramework:string) =
+    outputDirectoriesOfSdkProject (sprintf "<TargetFramework>%s</TargetFramework><TargetFrameworks>net472;net8.0</TargetFrameworks>" targetFramework)
+    |> shouldEqual [ for framework in ["net472"; "net8.0"] -> System.IO.Path.Combine("bin", "Debug", framework) |> normalizePath ]
+
+[<Test>]
+let ``should detect output path of the target framework of a netsdk project that sets it next to TargetFrameworks`` () =
+    // the SDK only builds TargetFramework
+    outputDirectoriesOfSdkProject "<TargetFramework>netstandard2.0</TargetFramework><TargetFrameworks>netstandard2.0;net45</TargetFrameworks>"
+    |> shouldEqual [ System.IO.Path.Combine("bin", "Debug", "netstandard2.0") |> normalizePath ]
+
+[<Test>]
+let ``should detect output path of each target framework that a netsdk project declares for the configuration`` () =
+    outputDirectoriesOfSdkProject "<TargetFrameworks Condition=\"'$(Configuration)' == 'Debug'\">net472;net8.0</TargetFrameworks>"
+    |> shouldEqual [ for framework in ["net472"; "net8.0"] -> System.IO.Path.Combine("bin", "Debug", framework) |> normalizePath ]
+
+[<TestCase("portable-net45+win8+wpa81", "Profile111")>]
+[<TestCase("Portable-Net45+Win8+WPA81", "Profile111")>]
+[<TestCase("portable-net45+win8+wpa81+wp8", "Profile259")>]
+let ``should detect output path of a portable netsdk project`` (targetFramework:string) (profile:string) =
+    outputDirectoriesOfSdkProject (sprintf "<TargetFramework>%s</TargetFramework><TargetFrameworkProfile>%s</TargetFrameworkProfile>" targetFramework profile)
+    |> shouldEqual [ System.IO.Path.Combine("bin", "Debug", targetFramework.ToLowerInvariant()) |> normalizePath ]
+
+[<TestCase("TargetFramework", "net8.0-windows")>]
+[<TestCase("TargetFrameworks", "net472;net8.0-windows")>]
+[<TestCase("TargetFrameworks", "NET472;net8.0")>]
+let ``should append each target framework as the SDK names it to the output path of a netsdk project`` (property:string) (frameworks:string) =
+    outputDirectoriesOfSdkProject (sprintf "<%s>%s</%s><OutputPath>build\\$(Configuration)\\</OutputPath>" property frameworks property)
+    |> shouldEqual [ for framework in frameworks.Split ';' -> System.IO.Path.Combine("build", "Debug", framework.ToLowerInvariant()) |> normalizePath ]
+
+[<Test>]
+let ``should append each target framework that a netsdk project declares for the configuration to its output path`` () =
+    let properties = "<TargetFrameworks Condition=\"'$(Configuration)' == 'Debug'\">net472;net8.0</TargetFrameworks><OutputPath>build\\$(Configuration)\\</OutputPath>"
+    let folder framework = System.IO.Path.Combine("build", "Debug", framework) |> normalizePath
+    // paket pack reads the assembly of the project in the output folder of its first framework
+    (sdkProject properties).GetOutputDirectory "Debug" "" None |> shouldEqual (folder "net472")
+    outputDirectoriesOfSdkProject properties |> shouldEqual [ folder "net472"; folder "net8.0" ]
+
+// paket pack reads the assembly of a project in the output folder of its first framework
+[<TestCase("<TargetFrameworks>$(ExtraTargetFramework) ;net8.0</TargetFrameworks>", "net8.0")>]
+[<TestCase("<TargetFramework>NET472</TargetFramework>", "net472")>]
+[<TestCase("<TargetFramework></TargetFramework><TargetFrameworks>net472;net8.0</TargetFrameworks>", "net472")>]
+[<TestCase("<TargetFrameworks Condition=\"'$(Configuration)' == 'Debug'\">net472;net8.0</TargetFrameworks>", "net472")>]
+let ``should detect output path of the first target framework of a netsdk project`` (properties:string) (folder:string) =
+    (sdkProject properties).GetOutputDirectory "Debug" "" None
+    |> shouldEqual (System.IO.Path.Combine("bin", "Debug", folder) |> normalizePath)

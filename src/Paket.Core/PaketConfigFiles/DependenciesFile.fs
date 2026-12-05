@@ -1,6 +1,6 @@
 namespace Paket
 
-/// [omit]
+/// <exclude/>
 module DependenciesFileSerializer =
     open Requirements
     open System
@@ -63,7 +63,7 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
     let tryMatchPackageLine packageNamePredicate (line : string) =
         let tokens = line.Split([|' '|], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.ToLowerInvariant().Trim())
         match List.ofArray tokens with
-        | "nuget"::packageName::_ when packageNamePredicate packageName -> Some packageName
+        | ("nuget" | "clitool")::packageName::_ when packageNamePredicate packageName -> Some packageName
         | _ -> None
 
     let isPackageLine name line = tryMatchPackageLine ((=) name) line |> Option.isSome
@@ -85,6 +85,19 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
                         i+1,currentGroup,firstLine,lastLine)
                 (0,Constants.MainDependencyGroup,0,textRepresentation.Count)
         firstLine,lastLine
+
+    /// The indentation of the first line of a named group that is neither blank nor a comment,
+    /// given to the lines added to that group; empty for the main group and for a new group.
+    let groupIndentation groupName (textRepresentation:System.Collections.Generic.List<string>) =
+        if groupName = Constants.MainDependencyGroup || not (groups.ContainsKey groupName) then
+            ""
+        else
+            let firstGroupLine,lastGroupLine = findGroupBorders groupName textRepresentation
+            seq { firstGroupLine .. min lastGroupLine (textRepresentation.Count - 1) }
+            |> Seq.map (fun i -> textRepresentation.[i])
+            |> Seq.tryFind (function DependenciesFileParser.Empty _ -> false | _ -> true)
+            |> Option.map (fun line -> line.Substring(0, line.Length - line.TrimStart().Length))
+            |> Option.defaultValue ""
 
     let tryFindPackageLine groupName (packageName:PackageName) =
         let name = packageName.CompareString
@@ -439,11 +452,11 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
         | None -> list.Add(restrictionString)
         | Some group ->
             let firstGroupLine,_ = findGroupBorders groupName list
-            let pos = ref firstGroupLine
-            while list.Count > !pos && list.[!pos].TrimStart().StartsWith "source" do
-                pos := !pos + 1
+            let mutable pos = firstGroupLine
+            while list.Count > pos && list.[pos].TrimStart().StartsWith "source" do
+                pos <- pos + 1
 
-            list.Insert(!pos,restrictionString)
+            list.Insert(pos,restrictionString)
 
         DependenciesFile(
             list
@@ -463,11 +476,11 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
         | None -> list.Add(strategyString)
         | Some group ->
             let firstGroupLine,_ = findGroupBorders groupName list
-            let pos = ref firstGroupLine
-            while list.Count > !pos && list.[!pos].TrimStart().StartsWith "source" do
-                pos := !pos + 1
+            let mutable pos = firstGroupLine
+            while list.Count > pos && list.[pos].TrimStart().StartsWith "source" do
+                pos <- pos + 1
 
-            list.Insert(!pos,strategyString)
+            list.Insert(pos,strategyString)
 
         DependenciesFile(
             list
@@ -487,11 +500,11 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
         | None -> list.Add(strategyString)
         | Some _ ->
             let firstGroupLine,_ = findGroupBorders groupName list
-            let pos = ref firstGroupLine
-            while list.Count > !pos && list.[!pos].TrimStart().StartsWith "source" do
-                pos := !pos + 1
+            let mutable pos = firstGroupLine
+            while list.Count > pos && list.[pos].TrimStart().StartsWith "source" do
+                pos <- pos + 1
 
-            list.Insert(!pos,strategyString)
+            list.Insert(pos,strategyString)
 
         DependenciesFile(
             list
@@ -512,7 +525,12 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
     member this.AddAdditionalPackage(groupName, packageName:PackageName,versionRequirement,resolverStrategy,settings,kind,?pinDown) =
         let pinDown = defaultArg pinDown false
 
-        let packageString = DependenciesFileSerializer.packageString kind packageName versionRequirement resolverStrategy settings
+        let list = new System.Collections.Generic.List<_>()
+        list.AddRange textRepresentation
+
+        let indent = groupIndentation groupName list
+
+        let packageString = indent + DependenciesFileSerializer.packageString kind packageName versionRequirement resolverStrategy settings
 
         // Try to find alphabetical matching position to insert the package
         let isPackageInLastSource =
@@ -538,8 +556,6 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
                 |> Seq.takeWhile (fun (p:PackageRequirement) -> p.Name <= packageName || not isPackageInLastSource)
                 |> List.ofSeq
 
-        let list = new System.Collections.Generic.List<_>()
-        list.AddRange textRepresentation
         let newGroupInserted =
             this.InsertGroup(groupName, list)
 
@@ -573,7 +589,7 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
                             | [] ->
                                 list.Insert(firstGroupLine,packageString)
                                 list.Insert(firstGroupLine,"")
-                                list.Insert(firstGroupLine,DependenciesFileSerializer.sourceString Constants.DefaultNuGetStream)
+                                list.Insert(firstGroupLine,indent + DependenciesFileSerializer.sourceString Constants.DefaultNuGetStream)
                             | _ -> list.Insert(lastGroupLine, packageString)
                         | p::_ ->
                             match tryFindPackageLine groupName p.Name with
@@ -585,20 +601,20 @@ type DependenciesFile(fileName,groups:Map<GroupName,DependenciesGroup>, textRepr
                     match tryFindPackageLine groupName p.Name with
                     | None -> list.Add packageString
                     | Some found ->
-                        let pos = ref (found + 1)
-                        let skipped = ref false
-                        while !pos < textRepresentation.Length - 1 &&
-                                (String.IsNullOrWhiteSpace textRepresentation.[!pos] ||
-                                 String.startsWithIgnoreCase "source" textRepresentation.[!pos] ||
-                                 String.startsWithIgnoreCase "cache" textRepresentation.[!pos]) do
-                            if (String.startsWithIgnoreCase "source" textRepresentation.[!pos]) ||
-                               (String.startsWithIgnoreCase "cache" textRepresentation.[!pos])
+                        let mutable pos = found + 1
+                        let mutable skipped = false
+                        while pos < textRepresentation.Length - 1 &&
+                                (String.IsNullOrWhiteSpace textRepresentation.[pos] ||
+                                 String.startsWithIgnoreCase "source" textRepresentation.[pos] ||
+                                 String.startsWithIgnoreCase "cache" textRepresentation.[pos]) do
+                            if (String.startsWithIgnoreCase "source" textRepresentation.[pos]) ||
+                               (String.startsWithIgnoreCase "cache" textRepresentation.[pos])
                             then
-                                skipped := true
-                            pos := !pos + 1
+                                skipped <- true
+                            pos <- pos + 1
 
-                        if !skipped then
-                            list.Insert(!pos,packageString)
+                        if skipped then
+                            list.Insert(pos,packageString)
                         else
                             list.Insert(found + 1,packageString)
 

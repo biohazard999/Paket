@@ -10,7 +10,7 @@ open Paket.Logging
 open Paket.Xml
 open Paket.PackageSources
 open Paket.Requirements
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 open Paket.PackagesConfigFile
 open InstallProcess
 
@@ -21,10 +21,10 @@ type CredsMigrationMode =
 
     static member Parse(s : string) =
         match s with
-        | "encrypt" -> ok Encrypt
-        | "plaintext" -> ok Plaintext
-        | "selective" -> ok Selective
-        | _ ->  InvalidCredentialsMigrationMode s |> fail
+        | "encrypt" -> Ok Encrypt
+        | "plaintext" -> Ok Plaintext
+        | "selective" -> Ok Selective
+        | _ ->  InvalidCredentialsMigrationMode s |> Error
 
     static member ToAuthentication mode sourceName auth =
         match mode, auth with
@@ -82,11 +82,11 @@ type NugetConfig =
             let doc = XmlDocument()
             ( use f = File.OpenRead file.FullName
               doc.Load(f))
-            (doc |> getNode "configuration").Value |> ok
+            (doc |> getNode "configuration").Value |> Ok
         with _ ->
             file
             |> NugetConfigFileParseError
-            |> fail
+            |> Error
 
     static member OverrideConfig nugetConfig (configNode : XmlNode) =
         let getAuth key =
@@ -145,6 +145,27 @@ type NugetEnv =
       NuGetTargets : FileInfo option
       NuGetExe : FileInfo option }
 
+let private nugetFolderOf (rootDirectory : DirectoryInfo) = DirectoryInfo(Path.Combine(rootDirectory.FullName, ".nuget"))
+
+/// The .nuget folder whose NuGet files convert-from-nuget deletes: none when it is a link, which may lead
+/// out of the repository; readNugetConfig still reads its nuget.config, as NuGet does
+let private tryNuGetFolder rootDirectory =
+    let nugetFolder = nugetFolderOf rootDirectory
+    if nugetFolder.Exists && not (isLink nugetFolder)
+    then Some nugetFolder
+    else None
+
+/// The folders that are links below the root directory, where FindAllFiles stops
+let private findLinkedFolders (rootDirectory : DirectoryInfo) =
+    let rec linkedFolders (directory : DirectoryInfo) =
+        seq {
+            for subDirectory in directory.GetDirectories() do
+                if not (isDotDirectory subDirectory) then
+                    if isLink subDirectory then yield subDirectory
+                    else yield! linkedFolders subDirectory
+        }
+    linkedFolders rootDirectory |> Seq.toList
+
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module NugetEnv =
     let create rootDirectory configFiles targets exe config packagesFiles =
@@ -156,22 +177,31 @@ module NugetEnv =
           NuGetExe = exe
         }
 
+    /// The nuget.config of a folder: file names are case-sensitive on Linux, so the names NuGet looks for are tried in its order
+    let private tryFindNuGetConfig (directory : DirectoryInfo) =
+        [ "nuget.config"; "NuGet.config"; "NuGet.Config" ]
+        |> List.tryPick (fun name ->
+            let fi = FileInfo(Path.Combine(directory.FullName, name))
+            if fi.Exists then Some fi else None
+        )
+
     let readNugetConfig(rootDirectory : DirectoryInfo) =
-        DirectoryInfo(Path.Combine(rootDirectory.FullName, ".nuget"))
+        nugetFolderOf rootDirectory
         |> List.unfold (fun di ->
                 match di with
                 | null -> None
-                | _ -> Some(FileInfo(Path.Combine(di.FullName, "nuget.config")), di.Parent))
+                | _ -> Some(tryFindNuGetConfig di, di.Parent))
+        |> List.choose id
         |> List.rev
         |> List.append [FileInfo(Path.Combine(Constants.AppDataFolder, "nuget", "nuget.config"))]
         |> List.filter (fun fi -> fi.Exists)
         |> List.fold (fun config file ->
                         config
-                        |> bind (fun config ->
+                        |> Result.bind (fun config ->
                             file
                             |> NugetConfig.GetConfigNode
-                            |> lift (NugetConfig.OverrideConfig config)))
-                        (ok NugetConfig.Empty)
+                            |> Result.map (NugetConfig.OverrideConfig config)))
+                        (Ok NugetConfig.Empty)
 
     let readNuGetPackages(rootDirectory : DirectoryInfo) =
         let readSingle(file : FileInfo) =
@@ -179,36 +209,80 @@ module NugetEnv =
                 { File = file
                   Type = if file.Directory.Name = ".nuget" then SolutionLevel else ProjectLevel
                   Packages = PackagesConfigFile.Read file.FullName }
-                |> ok
-            with _ -> fail (NugetPackagesConfigParseError file)
+                |> Ok
+            with _ -> Error (NugetPackagesConfigParseError file)
 
         let readPackages (projectFile : ProjectFile) : Result<ProjectFile * option<NugetPackagesConfig>, DomainMessage> =
             let path = Path.Combine(Path.GetDirectoryName(projectFile.FileName), Constants.PackagesConfigFile)
             if File.Exists path then
-                FileInfo(path) |> readSingle |> lift Some
+                FileInfo(path) |> readSingle |> Result.map Some
             else
-                Result.Succeed None
-            |> lift (fun configFile -> (projectFile,configFile))
+                Ok None
+            |> Result.map (fun configFile -> (projectFile,configFile))
 
-        let projectFiles = ProjectFile.FindAllProjects rootDirectory.FullName
+        // FindAllProjects does not descend into the folders that are links, which read warns about,
+        // so only the project files that are links are left to skip, with a warning
+        let projectFiles =
+            ProjectFile.FindAllProjects rootDirectory.FullName
+            |> Array.filter (fun projectFile ->
+                let file = FileInfo projectFile.FileName
+                if isLink file then
+                    traceWarnfn $"%s{file.FullName} is a link: convert-from-nuget leaves it unchanged."
+                    false
+                else true)
 
         projectFiles
         |> Array.map readPackages
-        |> collect
-    let read (rootDirectory : DirectoryInfo) = trial {
-        let configs = FindAllFiles(rootDirectory.FullName, "nuget.config") |> Array.toList
-        let targets = FindAllFiles(rootDirectory.FullName, "nuget.targets") |> Array.tryHead
-        let exe = FindAllFiles(rootDirectory.FullName, "nuget.exe") |> Array.tryHead
+        |> Array.toList
+        |> List.sequenceResultA
+
+    let read (rootDirectory : DirectoryInfo) = validation {
+        let rootNuGetFolder = nugetFolderOf rootDirectory
+        if isLink rootNuGetFolder
+        then traceWarnfn $"%s{rootNuGetFolder.FullName} is a link: convert-from-nuget reads its nuget.config, if any, but leaves its files in place."
+        for linkedFolder in findLinkedFolders rootDirectory do
+            traceWarnfn $"%s{linkedFolder.FullName} is a link: convert-from-nuget converts and removes nothing through it."
+
+        // FindAllFiles skips the dot folders, so the solution-level .nuget folder is searched on its own
+        let nugetFolder = tryNuGetFolder rootDirectory
+        let findNuGetFiles name =
+            [|
+                // the solution-level files come first, before the copies found in the packages folders
+                match nugetFolder with
+                | Some nugetFolder -> yield! nugetFolder.GetFiles() |> Array.filter (fun fi -> String.equalsIgnoreCase fi.Name name)
+                | None -> ()
+                yield! FindAllFiles(rootDirectory.FullName, name)
+            |]
+
+        // the nuget.config files to delete: the ones of the .nuget folder (unless it is a link) and of the root,
+        // which readNugetConfig reads, and the ones of the subfolders, which it does not
+        let root = rootDirectory.FullName.TrimEnd(Path.DirectorySeparatorChar)
+        let configs =
+            [
+              yield! nugetFolder |> Option.bind tryFindNuGetConfig |> Option.toList
+              yield! Option.toList (tryFindNuGetConfig rootDirectory)
+              yield! FindAllFiles(rootDirectory.FullName, "nuget.config")
+                     |> Array.filter (fun fi -> fi.Directory.FullName.TrimEnd(Path.DirectorySeparatorChar) <> root)
+            ]
+        let targets = findNuGetFiles "nuget.targets" |> Array.tryHead
+        let exe = findNuGetFiles "nuget.exe" |> Array.tryHead
         let! config = readNugetConfig rootDirectory
         let! packages = readNuGetPackages rootDirectory
 
         return create rootDirectory configs targets exe config packages
     }
 
+    /// The NuGet files convert-from-nuget deletes
+    let filesToRemove nugetEnv =
+        [ yield! nugetEnv.NuGetConfigFiles
+          yield! nugetEnv.NuGetProjectFiles |> List.choose (snd >> Option.map (fun packagesConfig -> packagesConfig.File))
+          yield! Option.toList nugetEnv.NuGetTargets
+          yield! Option.toList nugetEnv.NuGetExe ]
+
 type ConvertResultR =
     { NuGetEnv : NugetEnv
       PaketEnv : PaketEnv
-      SolutionFiles : SolutionFile [] }
+      SolutionFiles : ISolutionFile [] }
 
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module ConvertResultR =
@@ -323,9 +397,10 @@ let createDependenciesFileR (rootDirectory : DirectoryInfo) nugetEnv mode =
                 dependenciesFile.Add(groupName, packageName,versionRequirement.Range,installSettings, reqKind)) dependenciesFile
         try
             DependenciesFile.ReadFromFile dependenciesFileName
-            |> ok
-        with e -> DependenciesFileParseError (FileInfo dependenciesFileName, e) |> fail
-        |> lift addPackages
+            |> Ok
+        with e -> DependenciesFileParseError (FileInfo dependenciesFileName, e) |> Error
+        |> Result.map addPackages
+        |> Result.mapError List.singleton
 
     let create() =
         let sources =
@@ -337,14 +412,14 @@ let createDependenciesFileR (rootDirectory : DirectoryInfo) nugetEnv mode =
             |> List.map (fun (n, auth) -> n, auth |> Option.map (CredsMigrationMode.ToAuthentication mode n))
             |> List.filter (fun (key,v) -> key.Contains "NuGetFallbackFolder" |> not)
             |> List.map (fun (source, auth) ->
-                            try PackageSource.Parse(source,AuthProvider.ofFunction (fun _ -> auth)) |> ok
-                            with _ -> source |> PackageSourceParseError |> fail
-                            |> successTee PackageSource.WarnIfNoConnection)
+                            try PackageSource.Parse(source,AuthProvider.ofFunction (fun _ -> auth)) |> Ok
+                            with _ -> source |> PackageSourceParseError |> Error
+                            |> Result.tee (fun source -> PackageSource.WarnIfNoConnection(source, [])))
 
-            |> collect
+            |> List.sequenceResultA
 
         sources
-        |> lift (fun sources ->
+        |> Result.map (fun sources ->
             let sourceLines = sources |> List.map (fun s -> DependenciesFileSerializer.sourceString(s.ToString()))
             let packageLines =
                 packages
@@ -361,7 +436,7 @@ let createDependenciesFileR (rootDirectory : DirectoryInfo) nugetEnv mode =
             Paket.DependenciesFile(DependenciesFileParser.parseDependenciesFile dependenciesFileName false newLines))
 
     if File.Exists dependenciesFileName then read() else create()
-    |> lift (fun d -> d.SimplifyFrameworkRestrictions())
+    |> Result.map (fun d -> d.SimplifyFrameworkRestrictions())
 
 let convertPackagesConfigToReferencesFile projectFileName packagesConfig =
     let referencesFile = ProjectFile.FindOrCreateReferencesFile(FileInfo projectFileName)
@@ -437,70 +512,80 @@ let convertProjects nugetEnv =
 
         yield project, referencesFile]
 
-let createPaketEnv rootDirectory nugetEnv credsMirationMode = trial {
+let createPaketEnv rootDirectory nugetEnv credsMirationMode = result {
     let! depFile = createDependenciesFileR rootDirectory nugetEnv credsMirationMode
     let convertedProjects = convertProjects nugetEnv
     return PaketEnv.create rootDirectory depFile None convertedProjects
 }
 
-let updateSolutions (rootDirectory : DirectoryInfo) =
+/// Updates the solutions of the root directory, nugetFiles being the full paths of the NuGet files convert-from-nuget deletes
+let updateSolutions (rootDirectory : DirectoryInfo) (nugetFiles : string list) =
     let dependenciesFileName = Path.Combine(rootDirectory.FullName, Constants.DependenciesFileName)
-    let solutions =
-        FindAllFiles(rootDirectory.FullName, "*.sln")
-        |> Array.map (fun fi -> SolutionFile(fi.FullName))
+    // A solution that cannot be read or updated is left as it is, so that it does not stop the conversion.
+    let update (fi : FileInfo) (load : string -> ISolutionFile) =
+        try
+            let solution = load fi.FullName
+            solution.RemoveNuGetEntries nugetFiles
+            solution.AddPaketFolder(createRelativePath solution.FileName dependenciesFileName, None)
+            Some solution
+        with exn ->
+            traceWarnfn $"Could not update %s{fi.FullName}: convert-from-nuget leaves it unchanged, so it may still list the NuGet files it deletes and does not get the .paket folder.%s{Environment.NewLine}%s{exn.Message}"
+            None
 
-    for solution in solutions do
-        let dependenciesFileRef = createRelativePath solution.FileName dependenciesFileName
-        solution.RemoveNuGetEntries()
-        solution.AddPaketFolder(dependenciesFileRef, None)
+    FindAllFiles(rootDirectory.FullName, "*.sln*")
+    |> Array.choose (fun fi ->
+        match fi.Extension.ToLowerInvariant() with
+        | ".sln" | ".slnx" when isLink fi ->
+            traceWarnfn $"%s{fi.FullName} is a link: convert-from-nuget leaves it unchanged, so it may still list the NuGet files it deletes and does not get the .paket folder."
+            None
+        | ".sln" -> update fi (fun fileName -> SolutionFile fileName :> ISolutionFile)
+        | ".slnx" -> update fi (fun fileName -> SlnxSolutionFile fileName :> ISolutionFile)
+        | _ -> None)
 
-    solutions
-
-let createResult(rootDirectory, nugetEnv, credsMirationMode) = trial {
+let createResult(rootDirectory, nugetEnv, credsMirationMode) = result {
     let! paketEnv = createPaketEnv rootDirectory nugetEnv credsMirationMode
-    return ConvertResultR.create nugetEnv paketEnv (updateSolutions rootDirectory)
+    let nugetFiles = NugetEnv.filesToRemove nugetEnv |> List.map (fun fi -> fi.FullName)
+    return ConvertResultR.create nugetEnv paketEnv (updateSolutions rootDirectory nugetFiles)
 }
 
-let convertR rootDirectory force credsMigrationMode = trial {
+let convertR rootDirectory force credsMigrationMode : Validation<_, DomainMessage> = validation {
     let! credsMigrationMode =
         defaultArg
             (credsMigrationMode |> Option.map CredsMigrationMode.Parse)
-            (ok Encrypt)
+            (Ok Encrypt)
+
+    // checked first, so that NugetEnv.read does not warn about a conversion that is refused anyway
+    let! rootDirectory =
+        if force then Ok rootDirectory
+        else PaketEnv.ensureNotExists rootDirectory
 
     let! nugetEnv = NugetEnv.read rootDirectory
 
-    let! rootDirectory =
-        if force then ok rootDirectory
-        else PaketEnv.ensureNotExists rootDirectory
-
     return! createResult(rootDirectory, nugetEnv, credsMigrationMode)
 }
+
+/// Deletes a folder that convert-from-nuget has emptied, unless it is a link
+let internal deleteIfEmpty (directory : DirectoryInfo) =
+    if directory.Exists && not (isLink directory) && Seq.isEmpty (directory.EnumerateFileSystemInfos()) then
+        directory.Delete()
 
 let replaceNuGetWithPaket initAutoRestore installAfter result =
     let remove (fi : FileInfo) =
         tracefn "Removing %s" fi.FullName
         fi.Delete()
 
-    for f in result.NuGetEnv.NuGetConfigFiles do
+    // the same list gives the solution entries updateSolutions removed
+    for f in NugetEnv.filesToRemove result.NuGetEnv do
         remove f
 
-    result.NuGetEnv.NuGetProjectFiles
-    |> List.map (fun (_,n) -> n |> Option.map (fun x -> x.File))
-    |> List.choose id
-    |> List.iter remove
-
-    result.NuGetEnv.NuGetTargets |> Option.iter remove
     result.NuGetEnv.NuGetExe
     |> Option.iter
             (fun nugetExe ->
-            remove nugetExe
             traceWarnfn "Removed %s and added %s as dependency instead. Please check all paths."
                 nugetExe.FullName "NuGet.CommandLine")
 
-    match result.NuGetEnv.NuGetTargets ++ result.NuGetEnv.NuGetExe with
-    | Some fi when fi.Directory.EnumerateFileSystemInfos() |> Seq.isEmpty ->
-        fi.Directory.Delete()
-    | _ -> ()
+    result.NuGetEnv.NuGetTargets ++ result.NuGetEnv.NuGetExe |> Option.iter (fun fi -> deleteIfEmpty fi.Directory)
+    deleteIfEmpty (nugetFolderOf result.NuGetEnv.RootDirectory)
 
     result.PaketEnv.DependenciesFile.Save()
     for project, referencesFile in result.PaketEnv.Projects do
@@ -516,7 +601,7 @@ let replaceNuGetWithPaket initAutoRestore installAfter result =
 
     if initAutoRestore && (autoVSPackageRestore || result.NuGetEnv.NuGetTargets.IsSome) then
         try
-            VSIntegration.TurnOnAutoRestore result.PaketEnv |> returnOrFail
+            VSIntegration.TurnOnAutoRestore result.PaketEnv |> returnOrFailMany
         with
         | exn ->
             traceWarnfn "Could not enable auto restore%sMessage: %s" Environment.NewLine exn.Message

@@ -3,16 +3,15 @@
 open System.IO
 open Logging
 open System
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 open Domain
-open Releases
 open InstallProcess
 
 /// Deactivates the Visual Studio NuGet autorestore feature in all projects
 let TurnOffAutoRestore environment = 
     let exeDir = Path.Combine(environment.RootDirectory.FullName, Constants.PaketFolderName)
     
-    trial {
+    result {
         let paketTargetsPath = Path.Combine(exeDir, Constants.TargetsFileName)
         do! removeFile paketTargetsPath
 
@@ -28,27 +27,9 @@ let TurnOffAutoRestore environment =
 
 /// Activates the Visual Studio NuGet autorestore feature in all projects
 let TurnOnAutoRestore environment =
-    let exeDir = Path.Combine(environment.RootDirectory.FullName, Constants.PaketFolderName)
-
-    trial {
+    validation {
         do! TurnOffAutoRestore environment
-#if NO_BOOTSTRAPPER
-        do! downloadLatestTargets environment 
-#else
-        do! downloadLatestBootstrapperAndTargets environment 
-#endif
-        let paketTargetsPath = Path.Combine(exeDir, Constants.TargetsFileName)
-
-#if !NO_BOOTSTRAPPER
-        let bootStrapperFileName = Path.Combine(environment.RootDirectory.FullName, Constants.PaketFolderName, Constants.BootstrapperFileName)
-        let paketFileName = FileInfo(Path.Combine(environment.RootDirectory.FullName, Constants.PaketFolderName, Constants.PaketFileName))
-        try
-            if paketFileName.Exists then
-                paketFileName.Delete()
-            File.Move(bootStrapperFileName,paketFileName.FullName)
-        with
-        | _ -> ()
-#endif
+        let paketTargetsPath = RestoreProcess.extractPaketTargets environment.RootDirectory.FullName
 
         let projects =
             environment.Projects

@@ -10,7 +10,7 @@ open Paket.PackageResolver
 open Paket.ModuleResolver
 open Paket.PackageSources
 open Paket.Requirements
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 
 type LockFileGroup =
   { Name: GroupName
@@ -33,7 +33,7 @@ module LockFileSerializer =
         | true, x -> x
         | _ -> packageName
 
-    /// [omit]
+    /// <exclude/>
     let serializeOptionsAsLines options = [
         if options.Strict then yield "REFERENCES: STRICT"
         match options.Settings.GenerateLoadScripts with
@@ -93,7 +93,7 @@ module LockFileSerializer =
         | FrameworkRestriction.HasNoRestriction -> ()
         | list  -> yield "RESTRICTION: " + list.ToString() ]
 
-    /// [omit]
+    /// <exclude/>
     let serializePackages options (resolved : PackageResolution) =
         let sources =
             resolved
@@ -108,13 +108,13 @@ module LockFileSerializer =
             |> Seq.groupBy (fun (a,b,_) -> a)
 
         let all =
-            let hasReported = ref false
+            let mutable hasReported = false
             [ yield! serializeOptionsAsLines options
 
               for source, packages in sources do
-                  if not !hasReported then
+                  if not hasReported then
                     yield "NUGET"
-                    hasReported := true
+                    hasReported <- true
 
                   yield "  remote: " + String.quoted source
 
@@ -662,8 +662,11 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
     member this.CheckIfPackageExistsInAnyGroup (packageName:PackageName) =
         match groups |> Seq.tryFind (fun g -> g.Value.Resolution.ContainsKey packageName) with
         | Some group -> sprintf "%sHowever, %O was found in group %O." Environment.NewLine packageName group.Value.Name
-        | None -> ""
+        | None -> sprintf "%sThis usually means paket.lock is out of sync with paket.dependencies/paket.references. Try running 'paket install' or 'paket update' to regenerate paket.lock." Environment.NewLine
 
+    /// Raises the standard "package not found in paket.lock" error, including a hint about where else the package might be.
+    member this.FailPackageNotFoundInLockFile(package:PackageName,context,groupName:GroupName) : 'a =
+        failwithf "Package %O was referenced in %s, but it was not found in the paket.lock file in group %O.%s" package context groupName (this.CheckIfPackageExistsInAnyGroup package)
 
     /// Gets all dependencies of the given package
     member this.GetAllNormalizedDependenciesOf(groupName,package:PackageName,context) =
@@ -678,7 +681,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
                         for d,_,_ in package.Dependencies do
                             addPackage d
             | None ->
-                failwithf "Package %O was referenced in %s, but it was not found in the paket.lock file in group %O.%s" identity context groupName (this.CheckIfPackageExistsInAnyGroup package)
+                this.FailPackageNotFoundInLockFile(identity,context,groupName)
 
         addPackage package
 
@@ -689,7 +692,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
         match this.GetAllDependenciesOfSafe(groupName,package) with
         | Some packages -> packages
         | None ->
-            failwithf "Package %O was referenced in %s, but it was not found in the paket.lock file in group %O.%s" package context groupName (this.CheckIfPackageExistsInAnyGroup package)
+            this.FailPackageNotFoundInLockFile(package,context,groupName)
 
     /// Gets all dependencies of the given package in the given group.
     member __.GetAllDependenciesOfSafe(groupName:GroupName,package) =
@@ -739,7 +742,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
                     usedPackages.Add d |> ignore
 
             usedPackages |> Set.ofSeq
-        | None -> failwithf "Package %O was referenced in %s, but it was not found in the paket.lock file in group %O.%s" package context groupName (this.CheckIfPackageExistsInAnyGroup package)
+        | None -> this.FailPackageNotFoundInLockFile(package,context,groupName)
 
     member __.GetTransitiveDependencies(groupName) =
         let collectDependenciesForGroup group =
@@ -884,8 +887,8 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
 
     member this.GetOrderedPackageHull(groupName,referencesFile:ReferencesFile,targetProfileOpt) =
         let usedPackageKeys = HashSet<_>()
-        let toVisit = ref Set.empty
-        let cliTools = ref Set.empty
+        let mutable toVisit = Set.empty
+        let mutable cliTools = Set.empty
         let resolution =
             match this.Groups |> Map.tryFind groupName with
             | Some group -> group.Resolution
@@ -902,7 +905,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
 
                 match package.Kind with
                 | ResolvedPackageKind.DotnetCliTool ->
-                    cliTools := Set.add package !cliTools
+                    cliTools <- Set.add package cliTools
                 | ResolvedPackageKind.Package ->
                     let restore =
                         match targetProfileOpt with
@@ -921,14 +924,14 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
 
                     let deps = this.GetDirectDependenciesOfSafe(groupName,p.Name,referencesFile.FileName)
 
-                    toVisit := Set.add (k,p,deps) !toVisit
+                    toVisit <- Set.add (k,p,deps) toVisit
         | None -> ()
 
         let visited = Dictionary<_,_>()
 
-        while !toVisit <> Set.empty do
-            let current = Set.minElement !toVisit
-            toVisit := Set.remove current !toVisit
+        while toVisit <> Set.empty do
+            let current = Set.minElement toVisit
+            toVisit <- Set.remove current toVisit
 
             let visitKey,p,deps = current
             if visited.ContainsKey(visitKey) then ()
@@ -939,7 +942,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
             for dep in deps do
                 let deps = this.GetDirectDependenciesOfSafe(groupName,dep,referencesFile.FileName)
                 let packagageSettings = { p with Settings = { p.Settings with Aliases = Map.empty }}
-                toVisit := Set.add ((groupName,dep),packagageSettings,deps) !toVisit
+                toVisit <- Set.add ((groupName,dep),packagageSettings,deps) toVisit
 
         let emitted = HashSet<_>()
         [while visited.Count > 0 do
@@ -963,7 +966,7 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
                 let settings,dependencies = current.Value
                 let deps = Set.ofSeq dependencies
                 yield (current.Key,settings,deps)
-        ], !cliTools
+        ], cliTools
 
     member this.GetOrderedPackageHull(groupName,referencesFile:ReferencesFile) =
         this.GetOrderedPackageHull(groupName,referencesFile,None)
@@ -1004,15 +1007,14 @@ type LockFile (fileName:string, groups: Map<GroupName,LockFileGroup>) =
 
     member this.GetPackageHullSafe (referencesFile, groupName) =
         match referencesFile.Groups |> Map.tryFind groupName with
-        | None -> Result.Succeed Set.empty
+        | None -> Ok Set.empty
         | Some group ->
             group.NugetPackages
-            |> Seq.map (fun package ->
+            |> List.map (fun package ->
                 this.GetAllDependenciesOfSafe(groupName,package.Name)
-                |> failIfNone (ReferenceNotFoundInLockFile(referencesFile.FileName, groupName.ToString(), package.Name)))
-            |> collect
-            |> lift (Seq.concat >> Set.ofSeq)
-
+                |> Result.requireSome (ReferenceNotFoundInLockFile(referencesFile.FileName, groupName.ToString(), package.Name)))
+            |> List.sequenceResultA
+            |> Result.map (Seq.concat >> Set.ofSeq)
 
     member this.GetInstalledPackageModel (QualifiedPackageName(groupName, packageName)) =
         match this.Groups |> Map.tryFind groupName with

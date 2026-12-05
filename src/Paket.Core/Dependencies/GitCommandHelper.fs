@@ -21,7 +21,7 @@ let gitPath =
         "git"
     else
         let ev = Environment.GetEnvironmentVariable "GIT"
-        if not (String.IsNullOrWhiteSpace ev) then ev else ProcessHelper.findPath "GitPath" GitPath "git.exe"
+        if not (String.IsNullOrWhiteSpace ev) then ev else ProcessHelper.findPath GitPath "git.exe"
 
 
 /// Runs git.exe with the given command in the given repository directory.
@@ -30,14 +30,18 @@ let runGitCommand repositoryDir command =
         ProcessHelper.ExecProcessAndReturnMessages (fun info ->
           info.FileName <- gitPath
           info.WorkingDirectory <- repositoryDir
-          info.Arguments <- command) gitTimeOut
+          info.Arguments <- command
+          // Prevent git from blocking indefinitely on an interactive credential prompt when
+          // running on non-interactive build agents (e.g. CI). Without this, a git clone/fetch
+          // that requires authentication can hang forever instead of failing with a clear error.
+          info.EnvironmentVariables.["GIT_TERMINAL_PROMPT"] <- "0") gitTimeOut
 
     processResult.OK,processResult.Messages,ProcessHelper.toLines processResult.Errors
 
-/// [omit]
+/// <exclude/>
 let runGitCommandf fmt = Printf.ksprintf runGitCommand fmt
 
-/// [omit]
+/// <exclude/>
 let getGitResult repositoryDir command =
     let _,msg,_ = runGitCommand repositoryDir command
     msg
@@ -65,7 +69,7 @@ let gitCommand repositoryDir command =
         for m in msg do
             tracefn "%s" m
 
-/// [omit]
+/// <exclude/>
 let gitCommandf repositoryDir fmt = Printf.ksprintf (gitCommand repositoryDir) fmt
 
 /// Runs the git command and returns the results.

@@ -86,32 +86,6 @@ type UnparsedPackageFile =
     member x.BasePath =
         x.FullPath.Substring(0, x.FullPath.Length - (x.PathWithinPackage.Length + 1))
 
-module NuGetConfig =
-
-    let writeNuGetConfig directory sources =
-        let start = """<?xml version="1.0" encoding="utf-8"?>
-<configuration>
-    <packageSources>
-    <!--To inherit the global NuGet package sources remove the <clear/> line below -->
-    <clear />
-"""
-        let sb = StringBuilder start
-
-        let i = ref 1
-        for source in sources do
-            sb.AppendLine(sprintf "    <add key=\"source%d\" value=\"%O\" />" !i source) |> ignore
-
-        sb.Append("""
-    </packageSources>
-</configuration>""") |> ignore
-        let text = sb.ToString()
-        let fileName = Path.Combine(directory,Constants.NuGetConfigFile)
-        if not (File.Exists fileName) then
-            File.WriteAllText(fileName,text)
-        else
-            if File.ReadAllText(fileName) <> text then
-                File.WriteAllText(fileName,text)
-
 type FrameworkRestrictionsCache = string
 
 type NuGetPackageCache =
@@ -124,7 +98,7 @@ type NuGetPackageCache =
       Version: string
       CacheVersion: string }
 
-    static member CurrentCacheVersion = "8.1"
+    static member CurrentCacheVersion = "8.2"
 
     member this.WithDependencies (dependencies : (PackageName * VersionRequirement * FrameworkRestrictions) list) =
         { this with
@@ -327,7 +301,14 @@ let tryGetDetailsFromCache force nugetURL (packageName:PackageName) (version:Sem
         None
 
 /// Reads packageName and version from .nupkg file name
-let parsePackageInfoFromFileName fileName : (PackageName * SemVerInfo) option =
+let parsePackageInfoFromFileName (fileName:string) : (PackageName * SemVerInfo) option =
+    // Symbol packages are named "<name>.<version>.symbols.nupkg" - strip the ".symbols"
+    // suffix before parsing so symbol-only local feeds are still recognized.
+    let fileName =
+        if fileName.EndsWith(".symbols.nupkg", StringComparison.OrdinalIgnoreCase) then
+            fileName.Substring(0, fileName.Length - ".symbols.nupkg".Length) + ".nupkg"
+        else
+            fileName
     let regex = Regex ("^(?<name>.*?)\.(?<version>\d.*)\.nupkg$", RegexOptions.IgnoreCase)
     match regex.Match fileName with
     | matchResult when matchResult.Success && matchResult.Groups.Count = 3 ->
@@ -370,7 +351,6 @@ let getNuSpecFromNupkg (fileName:string) =
     if nuspecFile.Exists then
         Nuspec.Load(nuspecFile.FullName)
     else
-        fixArchive fileName
         use zipToCreate = new FileStream(fileName, FileMode.Open, FileAccess.Read)
         use zip = new ZipArchive(zipToCreate, ZipArchiveMode.Read)
         let zippedNuspec = zip.Entries |> Seq.find (fun f -> f.FullName.EndsWith ".nuspec")

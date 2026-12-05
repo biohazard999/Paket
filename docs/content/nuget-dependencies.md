@@ -56,6 +56,21 @@ The [`paket.lock` file](lock-file.html) will also reflect these settings.
 values are `basic` and `ntlm`. If no authentication type is specified, basic
 authentication will be used.
 
+It's also possible to specify the entire source line as an environment variable.
+This is useful if you don't want the feed URL (or its credentials) to appear in
+source control at all:
+
+```paket
+source %FEED_URL%
+```
+
+Here, the `FEED_URL` environment variable must contain everything that would
+normally follow the `source` keyword, for example:
+
+```text
+http://myserver/nuget/api/v2 username: "%PRIVATE_FEED_USER%" password: "%PRIVATE_FEED_PASS%" authtype: "ntlm"
+```
+
 **Note:** If [`paket.dependencies` file](dependencies-file.html) exists while
 running the [`convert-from-nuget` command](paket-convert-from-nuget.html), the
 `PRIVATE_FEED_USER` and `PRIVATE_FEED_PASS` will *not* be expanded. Please see
@@ -363,7 +378,7 @@ nuget FSharp.Core redirects: off
 ```
 
 You can also override the redirects settings per project, from its
-[`paket.references` file](references-files.html#Redirects-settings).
+[`paket.references` file](references-files.html#Overriding-settings-from).
 
 ### Referencing specific versions in projects
 
@@ -462,7 +477,7 @@ Note, however, that all [transitive dependencies](faq.html#transitive) will
 still get their *latest matching versions*, no matter the value of the
 `lowest_matching` modifier. If you want to influence the resolution of [transitive
 dependencies](faq.html#transitive) then read about the [`strategy`
-option](dependencies-file.html##Resolver-strategy-for-transitive-dependencies).
+option](dependencies-file.html#Resolver-strategy-for-transitive-dependencies).
 
 To request Paket to override the resolver strategy for a package, use the
 `lowest_matching: true` modifier:

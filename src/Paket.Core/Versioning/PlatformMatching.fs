@@ -1,7 +1,6 @@
 ﻿module Paket.PlatformMatching
 
 open System
-open ProviderImplementation.AssemblyReader.Utils.SHA1
 open Logging
 
 [<Literal>]
@@ -72,8 +71,15 @@ let [<Literal>] Penalty_Netcore = 100
 let [<Literal>] Penalty_Portable = 1000
 let [<Literal>] Penalty_UnsupportedProfile = 10000
 let [<Literal>] Penalty_Fallback = 100000
-let rec getPlatformPenalty =
-    memoize (fun (targetPlatform:TargetProfile,packagePlatform:TargetProfile) ->
+let private platformPenalties = System.Collections.Concurrent.ConcurrentDictionary<TargetProfile * TargetProfile, int>()
+
+let rec getPlatformPenalty (targetPlatform:TargetProfile,packagePlatform:TargetProfile) : int =
+    let platforms = targetPlatform,packagePlatform
+    match platformPenalties.TryGetValue platforms with
+    | true, penalty -> penalty
+    | _ -> platformPenalties.GetOrAdd(platforms, fun platforms -> computePlatformPenalty platforms)
+
+and private computePlatformPenalty (targetPlatform:TargetProfile,packagePlatform:TargetProfile) : int =
         if packagePlatform = targetPlatform then
             0
         else
@@ -103,7 +109,7 @@ let rec getPlatformPenalty =
                 | TargetProfile.SinglePlatform (DotNetStandard _), TargetProfile.SinglePlatform(MonoAndroid _) -> Penalty_Netcore + penalty
                 | TargetProfile.SinglePlatform _, TargetProfile.PortableProfile _ -> Penalty_Portable + penalty
                 | TargetProfile.PortableProfile _, TargetProfile.SinglePlatform _ -> Penalty_Portable + penalty
-                | _ -> penalty)
+                | _ -> penalty
 
 let getFrameworkPenalty (fr1, fr2) =
     getPlatformPenalty (TargetProfile.SinglePlatform fr1, TargetProfile.SinglePlatform fr2)
@@ -126,14 +132,6 @@ let getPathPenalty =
         | _ ->
             // No warnig -> should be reported later
             getPlatformPenalty(platform, TargetProfile.FindPortable false path.Platforms))
-
-[<Obsolete("Used in test code, use getPathPenalty instead.")>]
-let getFrameworkPathPenalty fr path =
-    match fr with
-    | [ h ] -> getPathPenalty (path, TargetProfile.SinglePlatform h)
-    | _ ->
-        // No warnig -> should be reported later
-        getPathPenalty (path, TargetProfile.FindPortable false fr)
 
 type PathPenalty = ParsedPlatformPath * int
 
@@ -213,6 +211,7 @@ let getTargetCondition (target:TargetProfile) =
     match target with
     | TargetProfile.SinglePlatform(platform) ->
         match platform with
+        | DotNetFramework(FrameworkVersion.V11) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v11.0'"
         | DotNetFramework(FrameworkVersion.V10) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v10.0'"
         | DotNetFramework(FrameworkVersion.V9) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v9.0'"
         | DotNetFramework(FrameworkVersion.V8) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v8.0'"
@@ -220,6 +219,8 @@ let getTargetCondition (target:TargetProfile) =
         | DotNetFramework(FrameworkVersion.V6) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v6.0'"
         | DotNetFramework(FrameworkVersion.V5) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", "$(TargetFrameworkVersion) == 'v5.0'"
         | DotNetFramework(version) ->"$(TargetFrameworkIdentifier) == '.NETFramework'", sprintf "$(TargetFrameworkVersion) == '%O'" version
+        | DotNet11WithOs(os) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", sprintf "($(TargetFrameworkVersion) == 'v11.0' And '$(TargetPlatformIdentifier)' == '%O')" os
+        | DotNet11Windows(version) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", sprintf "($(TargetFrameworkVersion) == 'v11.0' And '$(TargetPlatformIdentifier)' == 'Windows' And '$(TargetPlatformVersion)' == '%O')" version
         | DotNet10WithOs(os) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", sprintf "($(TargetFrameworkVersion) == 'v10.0' And '$(TargetPlatformIdentifier)' == '%O')" os
         | DotNet10Windows(version) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", sprintf "($(TargetFrameworkVersion) == 'v10.0' And '$(TargetPlatformIdentifier)' == 'Windows' And '$(TargetPlatformVersion)' == '%O')" version
         | DotNet9WithOs(os) ->"$(TargetFrameworkIdentifier) == '.NETCoreApp'", sprintf "($(TargetFrameworkVersion) == 'v9.0' And '$(TargetPlatformIdentifier)' == '%O')" os
@@ -257,9 +258,9 @@ let getTargetCondition (target:TargetProfile) =
         | XamarinWatch -> "$(TargetFrameworkIdentifier) == 'Xamarin.watchOS'", ""
         | UAP(version) -> "$(TargetFrameworkIdentifier) == '.NETCore'", sprintf "$(TargetFrameworkVersion) == '%O'" version.NetCoreVersion
         | XamarinMac -> "$(TargetFrameworkIdentifier) == 'Xamarin.Mac'", ""
-        | Native(NoBuildMode,NoPlatform) -> "true", ""
-        | Native(NoBuildMode,bits) -> (sprintf "'$(Platform)'=='%s'" bits.AsString), ""
-        | Native(profile,bits) -> (sprintf "'$(Configuration)|$(Platform)'=='%s|%s'" profile.AsString bits.AsString), ""
+        | Native(NoBuildMode,NoPlatform,_) -> "true", ""
+        | Native(NoBuildMode,bits,_) -> (sprintf "'$(Platform)'=='%s'" bits.AsString), ""
+        | Native(profile,bits,_) -> (sprintf "'$(Configuration)|$(Platform)'=='%s|%s'" profile.AsString bits.AsString), ""
         | Tizen version ->"$(TargetFrameworkIdentifier) == 'Tizen'", sprintf "$(TargetFrameworkVersion) == '%O'" version
         | XCode version ->"$(TargetFrameworkIdentifier) == 'XCode'", sprintf "$(TargetFrameworkVersion) == '%O'" version
         | Unsupported s -> "", ""
@@ -288,12 +289,15 @@ let getCondition (referenceCondition:string option) (targets : TargetProfile Set
         |> CheckIfFullyInGroupS "WindowsPhone" (function TargetProfile.SinglePlatform (WindowsPhone _) -> true | _ -> false)
 
     let conditions =
-        if targets.Count = 1 && targets |> Set.minElement = TargetProfile.SinglePlatform(Native(NoBuildMode,NoPlatform)) then
+        if targets.Count = 1 && (match targets |> Set.minElement with
+                                 | TargetProfile.SinglePlatform(Native(NoBuildMode,NoPlatform,_)) -> true
+                                 | _ -> false)
+        then
             targets
         else
             targets
             |> Set.filter (function
-                           | TargetProfile.SinglePlatform(Native(NoBuildMode,NoPlatform)) -> false
+                           | TargetProfile.SinglePlatform(Native(NoBuildMode,NoPlatform,_)) -> false
                            | _ -> true)
         |> Seq.map getTargetCondition
         |> Seq.filter (fun (_, v) -> v <> "false")

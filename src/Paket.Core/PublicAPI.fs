@@ -7,7 +7,7 @@ open Paket.PackageSources
 open System
 open System.Xml
 open System.IO
-open Chessie.ErrorHandling
+open FsToolkit.ErrorHandling
 open PackageResolver
 open Requirements
 
@@ -94,13 +94,8 @@ type Dependencies(dependenciesFileName: string) =
                 false
         )
 
-#if !NO_BOOTSTRAPPER
-        let deps = Dependencies.Locate()
-        deps.DownloadLatestBootstrapper()
-#endif
-
     /// Initialize paket.dependencies file in the given directory
-    static member Init(directory, sources, additional, downloadBootstrapper) =
+    static member Init(directory, sources, additional) =
         let directory = DirectoryInfo(directory)
 
         RunInLockedAccessMode(
@@ -111,14 +106,6 @@ type Dependencies(dependenciesFileName: string) =
                 false
         )
 
-#if !NO_BOOTSTRAPPER
-        if downloadBootstrapper then
-            let deps = Dependencies.Locate(directory.FullName)
-            deps.DownloadLatestBootstrapper()
-#else
-        ignore downloadBootstrapper
-#endif
-
     /// Converts the solution from NuGet to Paket.
     static member ConvertFromNuget(force: bool,installAfter: bool, initAutoRestore: bool,credsMigrationMode: string option, ?directory: DirectoryInfo) : unit =
         let dir = defaultArg directory (DirectoryInfo(Directory.GetCurrentDirectory()))
@@ -128,7 +115,7 @@ type Dependencies(dependenciesFileName: string) =
             Path.Combine(rootDirectory.FullName,Constants.PaketFilesFolderName),
             fun () ->
                 NuGetConvert.convertR rootDirectory force credsMigrationMode
-                |> returnOrFail
+                |> returnOrFailMany
                 |> NuGetConvert.replaceNuGetWithPaket initAutoRestore installAfter
         )
 
@@ -138,9 +125,9 @@ type Dependencies(dependenciesFileName: string) =
             Path.Combine(this.RootPath,Constants.PaketFilesFolderName),
             fun () ->
                 PaketEnv.fromRootDirectory this.RootDirectory
-                >>= PaketEnv.ensureNotInStrictMode
-                >>= Simplifier.simplify interactive
-                |> returnOrFail
+                |> Validation.bind (PaketEnv.ensureNotInStrictMode >> Result.mapError List.singleton)
+                |> Validation.bind (Simplifier.simplify interactive)
+                |> returnOrFailMany
                 |> Simplifier.updateEnvironment
                 false
         )
@@ -156,10 +143,10 @@ type Dependencies(dependenciesFileName: string) =
 
     /// Binds the given processing ROP function to current environment and executes it.
     /// Throws on failure.
-    member private this.Process f =
+    member private this.Process (f: PaketEnv -> Validation<_, DomainMessage>) =
         PaketEnv.fromRootDirectory(this.RootDirectory)
-        >>= f
-        |> returnOrFail
+        |> Validation.bind f
+        |> returnOrFailMany
 
     /// Adds the given package without version requirements to the dependencies file.
     member this.Add(groupName, package: string): unit = this.Add(groupName, package,"")
@@ -272,7 +259,7 @@ type Dependencies(dependenciesFileName: string) =
                             { UpdaterOptions.Default with Common = options }))
 
     /// Creates a paket.dependencies file with the given text in the current directory and installs it.
-    static member Install(dependencies, ?path: string, ?force, ?withBindingRedirects, ?cleanBindingRedirects, ?createNewBindingFiles, ?onlyReferenced, ?semVerUpdateMode, ?touchAffectedRefs, ?generateLoadScripts, ?providedFrameworks, ?providedScriptTypes) =
+    static member Install(dependencies: string, ?path: string, ?force, ?withBindingRedirects, ?cleanBindingRedirects, ?createNewBindingFiles, ?onlyReferenced, ?semVerUpdateMode, ?touchAffectedRefs, ?generateLoadScripts, ?providedFrameworks, ?providedScriptTypes) =
         let path = defaultArg path (Directory.GetCurrentDirectory())
         let fileName = Path.Combine(path, Constants.DependenciesFileName)
         File.WriteAllText(fileName, dependencies)
@@ -430,42 +417,15 @@ type Dependencies(dependenciesFileName: string) =
                 this.Restore(force, group, Array.toList referencesFiles, touchAffectedRefs, ignoreChecks,  failOnFailedChecks, targetFramework, outputPath)
 
     /// Lists outdated packages.
-    [<Obsolete("Use ShowOutdated with the force parameter set to true to get the old behavior")>]
-    member this.ShowOutdated(strict: bool, includePrereleases: bool, groupName: string Option): unit =
-        this.ShowOutdated(strict, true, includePrereleases, groupName)
-
     member this.ShowOutdated(strict: bool, force: bool, includePrereleases: bool, groupName: string Option): unit =
-        FindOutdated.ShowOutdated strict force includePrereleases groupName |> this.Process
+        this.Process (FindOutdated.ShowOutdated strict force includePrereleases groupName >> Result.mapError List.singleton)
 
     /// Finds all outdated packages.
-    [<Obsolete("Use FindOutdated with the force parameter set to true to get the old behavior")>]
-    member this.FindOutdated(strict: bool, includePrereleases: bool, groupName: string Option): (string * string * SemVerInfo) list =
-        this.FindOutdated(strict, true, includePrereleases, groupName)
-
     member this.FindOutdated(strict: bool, force: bool, includePrereleases: bool, groupName: string Option): (string * string * SemVerInfo) list =
-        FindOutdated.FindOutdated strict force includePrereleases groupName
-        |> this.Process
+        this.Process (FindOutdated.FindOutdated strict force includePrereleases groupName >> Result.mapError List.singleton)
         |> List.map (fun (g, p,_,newVersion) -> g.ToString(),p.ToString(),newVersion)
 
-    /// Downloads the latest paket.bootstrapper into the .paket folder and try to rename it to paket.exe in order to activate magic mode.
-    member this.DownloadLatestBootstrapper() : unit =
-        RunInLockedAccessMode(
-            Path.Combine(this.RootPath,Constants.PaketFilesFolderName),
-            fun () ->
-                this.Process Releases.downloadLatestBootstrapperAndTargets
-                let bootStrapperFileName = Path.Combine(this.RootPath,Constants.PaketFolderName, Constants.BootstrapperFileName)
-                let paketFileName = FileInfo(Path.Combine(this.RootPath,Constants.PaketFolderName, Constants.PaketFileName))
-                try
-                    if paketFileName.Exists then
-                        paketFileName.Delete()
-                    File.Move(bootStrapperFileName,paketFileName.FullName)
-                    false
-                with
-                | _ ->
-                    false
-        )
-
-    /// Pulls new paket.targets and bootstrapper and puts them into .paket folder.
+    /// Writes paket.targets into the .paket folder and imports it into the projects without the .NET SDK.
     member this.TurnOnAutoRestore(): unit =
         RunInLockedAccessMode(
             Path.Combine(this.RootPath,Constants.PaketFilesFolderName),
@@ -475,7 +435,7 @@ type Dependencies(dependenciesFileName: string) =
     member this.TurnOffAutoRestore(): unit =
         RunInLockedAccessMode(
             Path.Combine(this.RootPath,Constants.PaketFilesFolderName),
-            fun () -> VSIntegration.TurnOffAutoRestore |> this.Process; false)
+            fun () -> this.Process (VSIntegration.TurnOffAutoRestore >> Result.mapError List.singleton); false)
 
     /// Returns the installed version of the given package.
     member this.GetInstalledVersion(packageName: string): string option =
@@ -509,7 +469,7 @@ type Dependencies(dependenciesFileName: string) =
     member this.GetDefinedNuGetFeeds() : string list =
         let configured =
             match NuGetConvert.NugetEnv.readNugetConfig(this.RootDirectory) with
-            | Result.Ok(config,_) -> config.PackageSources |> Map.toList |> List.map (snd >> fst)
+            | Ok config -> config.PackageSources |> Map.toList |> List.map (snd >> fst)
             | _ -> []
         Constants.DefaultNuGetStream :: configured
         |> List.distinct
@@ -558,7 +518,7 @@ type Dependencies(dependenciesFileName: string) =
     member this.GetLibraries(groupName,packageName,frameworkIdentifier:TargetProfile) =
         this
           .GetInstalledPackageModel(groupName,packageName)
-          .GetLibReferences(frameworkIdentifier)
+          .GetLegacyReferences(frameworkIdentifier)
 
     /// Returns the installed versions of all direct dependencies which are referenced in the references file.
     member this.GetDirectDependencies(referencesFile:ReferencesFile): (string * string * string) list =
@@ -650,7 +610,7 @@ type Dependencies(dependenciesFileName: string) =
     member this.FindReferencesFor(group:string,package:string): string list =
         FindReferences.FindReferencesForPackage (GroupName group) (PackageName package) |> this.Process |> List.map (fun p -> p.FileName)
 
-    static member private FindPackagesByNameAsync(sources:PackageSource seq,searchTerm,?maxResults) =
+    static member private FindPackagesByNameAsync(root,sources:PackageSource seq,searchTerm,?maxResults) =
         let maxResults = defaultArg maxResults 1000
         let sources = sources |> Seq.toList |> List.distinct
         match sources with
@@ -673,8 +633,12 @@ type Dependencies(dependenciesFileName: string) =
                 |> Async.map (FSharp.Core.Result.mapError (fun err -> s.Url, err))
             | LocalNuGet(s,_) ->
                 async {
+                    let feed = Utils.getDirectoryInfoForLocalNuGetFeed (Utils.normalizeLocalPath s) None root
                     return
-                        Fake.Globbing.search s (sprintf "**/*%s*" searchTerm)
+                        // On Linux, the glob matches the file names with their case, and `dotnet nuget push` writes
+                        // them in lowercase: the search term is matched without case, as on nuget.org.
+                        Globbing.search feed.FullName "**/*.nupkg"
+                        |> List.filter (fun file -> String.containsIgnoreCase searchTerm (Path.GetFileNameWithoutExtension file))
                         |> List.distinctBy (fun s ->
                             let parts = FileInfo(s).Name.Split('.')
                             let nameParts = parts |> Seq.takeWhile (fun x -> x <> "nupkg" && System.Int32.TryParse x |> fst |> not)
@@ -697,28 +661,43 @@ type Dependencies(dependenciesFileName: string) =
                     return [||]
             })
 
-    static member FindPackagesByName(sources:PackageSource seq,searchTerm,?maxResults) =
+    /// Finds the packages that match the search term. The relative paths of local feeds
+    /// are taken from root, the folder of paket.dependencies.
+    static member FindPackagesByName(root:string,sources:PackageSource seq,searchTerm:string,?maxResults) =
         let maxResults = defaultArg maxResults 1000
-        Dependencies.FindPackagesByNameAsync(sources,searchTerm,maxResults)
+        Dependencies.FindPackagesByNameAsync(root,sources,searchTerm,maxResults)
         |> Async.Parallel
         |> Async.RunSynchronously
         |> Seq.concat
         |> Seq.toList
         |> List.distinct
 
-    static member SearchPackagesByName(sources:PackageSource seq,searchTerm,?cancellationToken,?maxResults) : IObservable<string> =
+    /// Finds the packages that match the search term. The relative paths of local feeds
+    /// are taken from the current directory.
+    static member FindPackagesByName(sources:PackageSource seq,searchTerm:string,?maxResults) =
+        Dependencies.FindPackagesByName(Directory.GetCurrentDirectory(),sources,searchTerm,?maxResults = maxResults)
+
+    /// Searches the packages that match the search term. The relative paths of local feeds
+    /// are taken from root, the folder of paket.dependencies.
+    static member SearchPackagesByName(root:string,sources:PackageSource seq,searchTerm:string,?cancellationToken,?maxResults) : IObservable<string> =
         let cancellationToken = defaultArg cancellationToken (System.Threading.CancellationToken())
         let maxResults = defaultArg maxResults 1000
-        Dependencies.FindPackagesByNameAsync(sources,searchTerm,maxResults)
+        Dependencies.FindPackagesByNameAsync(root,sources,searchTerm,maxResults)
         |> Seq.map (Observable.ofAsyncWithToken cancellationToken)
         |> Seq.reduce Observable.merge
         |> Observable.flatten
         |> Observable.distinct
 
+    /// Searches the packages that match the search term. The relative paths of local feeds
+    /// are taken from the current directory.
+    static member SearchPackagesByName(sources:PackageSource seq,searchTerm:string,?cancellationToken,?maxResults) : IObservable<string> =
+        Dependencies.SearchPackagesByName(Directory.GetCurrentDirectory(),sources,searchTerm,?cancellationToken = cancellationToken,?maxResults = maxResults)
+
     member this.SearchPackagesByName(searchTerm,?cancellationToken,?maxResults) : IObservable<string> =
         let cancellationToken = defaultArg cancellationToken (System.Threading.CancellationToken())
         let maxResults = defaultArg maxResults 1000
         Dependencies.SearchPackagesByName(
+            this.RootPath,
             this.GetSources() |> Seq.collect (fun kv -> kv.Value),
             searchTerm,
             cancellationToken,
@@ -819,48 +798,6 @@ type Dependencies(dependenciesFileName: string) =
 
 
     /// Fix the transitive references in a list of generated .nuspec files
-    [<Obsolete "Use a real references file instead. Note that this overload doesn't take a 'real' references file.">]
-    static member FixNuspecs (referencesFile:string, nuspecFileList:string list) =
-
-        for nuspecFile in nuspecFileList do
-            if not (File.Exists nuspecFile) then
-                failwithf "Specified file '%s' does not exist." nuspecFile
-
-        for nuspecFile in nuspecFileList do
-            let nuspecText = File.ReadAllText nuspecFile
-
-            let doc =
-                try let doc = Xml.XmlDocument() in doc.LoadXml nuspecText
-                    doc
-                with exn -> raise (Exception(sprintf "Could not parse nuspec file '%s'." nuspecFile, exn))
-
-            if not (File.Exists referencesFile) then
-                failwithf "Specified references-file '%s' does not exist." referencesFile
-
-            let referencesText = File.ReadAllLines referencesFile
-            let transitiveReferences =
-                referencesText |> Array.map (fun l -> l.Split [|','|])
-                |> Array.choose (fun x -> if x.[2] = "Transitive" then Some x.[0] else None)
-                |> Set.ofArray
-
-            let rec traverse (parent:XmlNode) =
-                let nodesToRemove = ResizeArray()
-                for node in parent.ChildNodes do
-                    if node.Name = "dependency" then
-                        let packageName =
-                            match node.Attributes.["id"] with null -> "" | x -> x.InnerText
-
-                        if transitiveReferences.Contains packageName then
-                            nodesToRemove.Add node |> ignore
-
-                if nodesToRemove.Count = 0 then
-                    for node in parent.ChildNodes do traverse node
-                else
-                    for node in nodesToRemove do parent.RemoveChild node |> ignore
-            traverse doc
-            use fileStream = File.Open (nuspecFile, FileMode.Create)
-            doc.Save fileStream
-
     static member FixNuspecs (projectFile: ProjectFile, referencesFile:ReferencesFile, nuspecFileList:string list) =
         Dependencies.FixNuspecs (projectFile, referencesFile, nuspecFileList, [])
 

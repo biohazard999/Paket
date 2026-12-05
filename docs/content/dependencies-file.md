@@ -33,7 +33,7 @@ The file specifies that Paket's NuGet dependencies should be downloaded from
 * [FAKE](http://fsharp.github.io/FAKE/) version
   [3.4 <= x < 4.0](nuget-dependencies.html#Pessimistic-version-constraint)
 * [DotNetZip](http://dotnetzip.codeplex.com/) with a version that is at
-  [least 1.9](nuget-dependencies.html#Greater-than-or-equal-version-constraint)
+  [least 1.9](nuget-dependencies.html#Further-version-constraints)
 * [FSUnit.fs](https://github.com/forki/FsUnit) from GitHub
 * [GitHub Gist](https://gist.github.com) number
   [1972349](https://gist.github.com/Thorium/1972349)
@@ -62,10 +62,11 @@ Paket supports the following source types:
 
 ### Required Paket version
 
-It is possible to require a specific Paket version for a
-[`paket.dependencies` file](dependencies-file.html). This can be achieved by a
-line which starts with `version` followed by a requested `paket.exe` version and
-optionally [bootstrapper command line](bootstrapper.html) arguments:
+Up to Paket 11, `paket.bootstrapper.exe` read a line which starts with `version`
+followed by the requested `paket.exe` version and optionally bootstrapper
+command line arguments. Paket itself ignores this line: with the .NET tool, pin
+the version of Paket in `.config/dotnet-tools.json` instead, see
+[installation](installation.html#Local-tool).
 
 ```paket
 version 3.24.1
@@ -147,7 +148,7 @@ The supported framework identifiers include:
 * Mono for Android: `monoandroid{version}`
 * Mono for Mac: `monomac`
 * MonoTouch: `monotouch`
-* Native: `native` or `native({buildmode},{platform})`
+* Native: `native` or `native({buildmode},{platform})` or `native{major}` / `native{major}.{minor}` (e.g. `native0.0`)
 * Xamarin for Mac: `xamarinmac`
 * Xamarin for iOS: `xamarinios`
 * Xamarin for watchOS: `xamarinwatchos`
@@ -441,7 +442,7 @@ Note, however, that all [transitive dependencies](faq.html#transitive) will
 still get their *latest matching versions*, no matter the value of the
 `lowest_matching` option. If you want to influence the resolution of
 [transitive dependencies](faq.html#transitive) then read about the
-[strategy option](dependencies-file.html#Strategy-option).
+[strategy option](dependencies-file.html#Resolver-strategy-for-transitive-dependencies).
 
 The global option may be
 [overridden per package](nuget-dependencies.html#Resolver-strategy-for-direct-dependencies).

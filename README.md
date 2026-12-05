@@ -1,5 +1,4 @@
-[![Travis build status](https://api.travis-ci.org/fsprojects/Paket.svg?branch=master)](https://travis-ci.org/fsprojects/Paket?branch=master)
-[![Appveyor Build status](https://ci.appveyor.com/api/projects/status/f77ejdp6mtkris2u/branch/master?svg=true)](https://ci.appveyor.com/project/paket/paket/branch/master)
+[![CI Build status](https://github.com/fsprojects/Paket/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/fsprojects/Paket/actions/workflows/ci.yml)
 [![NuGet Status](https://img.shields.io/nuget/v/Paket.svg?style=flat)](https://www.nuget.org/packages/Paket/)
 [![Join the chat at https://gitter.im/fsprojects/Paket](https://badges.gitter.im/Join%20Chat.svg)](https://gitter.im/fsprojects/Paket?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
 [![Twitter](https://img.shields.io/badge/Twitter-PaketManager-blue.svg)](https://twitter.com/PaketManager)
@@ -28,8 +27,7 @@ For more reasons see the [FAQ][10].
  - [Source code][1]
  - [Documentation][2]
  - [Getting started guide](https://fsprojects.github.io/Paket/get-started.html)
- - Download [paket.exe][3]
- - Download [paket.bootstrapper.exe][3]
+ - Install the [Paket .NET tool](https://fsprojects.github.io/Paket/installation.html): `dotnet tool install paket`
 
 ## Troubleshooting and support
 
@@ -42,7 +40,7 @@ For more reasons see the [FAQ][10].
  - Build the solution with Visual Studio, `build.cmd` or `build.sh`.
  - Create a topic specific branch in git. Add a nice feature in the code. Do not
    forget to add tests and/or docs.
- - Run `build.cmd` (`build.sh` on Mono) to make sure all tests are still
+ - Run `build.cmd` (`build.sh` on Linux/macOS) to make sure all tests are still
    passing.
  - When built, you'll find the binaries in `./bin` which you can then test
    with locally, to ensure the bug or feature has been successfully implemented.
@@ -68,7 +66,6 @@ The default maintainer account for projects under "fsprojects" is [@fsprojectsgi
 
  [1]: https://github.com/fsprojects/Paket/
  [2]: https://fsprojects.github.io/Paket/
- [3]: https://github.com/fsprojects/Paket/releases/latest
  [4]: https://github.com/fsprojects/Paket/issues
  [5]: https://twitter.com/PaketManager
  [6]: https://github.com/fsprojects/Paket/blob/master/LICENSE.txt

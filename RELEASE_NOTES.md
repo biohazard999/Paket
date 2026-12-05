@@ -1,3 +1,278 @@
+#### Unreleased
+
+#### 12.0.1
+
+* deps(BREAKING): Replace Chessie with FsToolkit.ErrorHandling in Paket.Core. Recompile callers of affected APIs and replace Chessie patterns and helpers with F# `Ok` and `Error`. `CredsMigrationMode.Parse` returns one error, and `LockFile.GetPackageHullSafe` returns a list of errors - https://github.com/fsprojects/Paket/pull/4513
+* fix: `paket add` indents the lines that it writes into an indented group of `paket.dependencies`, the package and the `source` that it adds to a group without one, as the first line of the group: it wrote them at column 0. In a new group, they stay at column 0 - https://github.com/fsprojects/Paket/issues/3784
+* fix: `paket add` indents the lines that it writes into an indented group of `paket.dependencies`, the package and the `source` that it adds to a group without one, as the first line of the group that is not a comment: it wrote them at column 0. In a new group, they stay at column 0 - https://github.com/fsprojects/Paket/issues/3784
+* fix: `paket pack` packs only the framework of `TargetFramework` when a project sets it next to `TargetFrameworks`, as the SDK builds only that one: it also took the frameworks of `TargetFrameworks`, and failed with "Unable to find Release output path node" when the project sets no `OutputPath`
+* fix: `paket pack` takes the frameworks that a project declares for the build configuration, as in a `PropertyGroup` with `Condition=" '$(Configuration)' == 'Release' "`, and for the platform of `--build-platform`: it read the project file without the configuration and platform set. When the project declares its frameworks only under such a condition, pack failed with "Unable to find Release output path node", or with "Could not find file" for the assembly of the project when it sets an `OutputPath`; otherwise, pack took the frameworks that the project declares without a condition. Without `--build-platform`, the platform stays empty, where the SDK takes `AnyCPU`: a condition such as `'$(Configuration)|$(Platform)' == 'Release|AnyCPU'` needs `--build-platform AnyCPU` - https://github.com/fsprojects/Paket/issues/3799
+* fix: `paket find-packages` reads only the `.nupkg` files of a local feed. In a feed with a folder per package and version, as `dotnet nuget push` writes it, it also took the other files whose name has the search text, and could take the `.nupkg.sha512` file next to a `.nupkg` for the package, which failed with "End of Central Directory record could not be found"
+* fix: `paket find-packages` ignores the case of the search text in a local feed, as on nuget.org. On Linux, it found only the packages whose `.nupkg` file name has the text in the same case: in a feed written by `dotnet nuget push`, whose file names are in lowercase, it found nothing for a text with an uppercase letter, such as the ID of the package
+* fix: `paket find-packages` finds the packages of a local feed whose path starts with `~/` or is relative, as `paket install` does: in the home directory, or from the folder of `paket.dependencies`. It looked for them from the current folder, taking `~` as a folder name, so that it found none of the packages of a feed in `~/`, nor of a relative feed when run from a subfolder - https://github.com/fsprojects/Paket/issues/4243
+* fix: Paket takes the local feeds `source ~`, `source ~/` and those whose path starts with `~\`, as `source ~\nuget`, in the home directory, as those whose path starts with `~/`: it took them as relative to the folder of `paket.dependencies`
+* See 12.0.1-alpha001 
+
+#### 12.0.1-alpha001 - 2026-11-28
+
+* fix: `paket install` and `paket update` add `<AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>` to a project only when they write binding redirects to its `app.config` or `web.config`, and only when the project doesn't set the property: an `AutoGenerateBindingRedirects` of `false` stays `false`. They used to set it to `true` in every project with such a file, also when no redirect was written, as with `redirects: off`, and saved those project files (#4158, #4139)
+* fix: The bash completion completes `paket` too, not only `paket.exe`: a global tool, a Paket installed with `--tool-path` or the `paket` alias of `dotnet paket`. It falls back to file names, as in `paket pack out<TAB>`. Remove the `complete -F _paket paket` that the README advised for the alias: it replaces the one of the script, without that fallback
+* fix(BREAKING): Completing a package, a version or a group in zsh no longer runs files of the repository. The completion runs the `paket.dll` of the local tool restored in `NUGET_PACKAGES` or `~/.nuget/packages`, with `dotnet`, instead of `dotnet paket`, which the `sdk.paths` of the `global.json` of the repository can point at an SDK of the repository. It reads no `NuGet.config`: export `NUGET_PACKAGES` when yours sets `globalPackagesFolder`. It no longer runs `.paket/paket.exe` first, which can be the one of Paket 11 that fails without mono outside Windows, nor any Paket of the current folder unless the `paket-executable` style lists it: for a Paket installed with `--tool-path .paket`, add `zstyle ':completion::complete:paket:*' paket-executable ./.paket/paket`
+* fix(BREAKING): The zsh completion completes package IDs and versions from `https://www.nuget.org/api/v2`, or from the sources of the `package-sources` style, instead of the sources of `paket.dependencies`: their credentials can name environment variables, whose values `paket find-packages` sent to those sources when TAB ran it. To query other feeds, add `zstyle ':completion::complete:paket:*' package-sources https://www.nuget.org/api/v2 https://example.com/feed/v2`: Paket doesn't send them the credentials stored with `paket config add-credentials`, and only reads the versions of a v2 feed. It no longer completes the warnings that paket prints, such as `Ignoring error when requesting`, and a quote in the word being completed no longer breaks the command
+* fix: The zsh completion runs the local tool of the closest `.config/dotnet-tools.json` or `dotnet-tools.json` from the current folder up that declares paket, without looking above an `isRoot` one, as dotnet does; else, or when that tool isn't restored, a global tool. It used to read only `./.config/dotnet-tools.json`, where any `"paket"` counted
+* fix: The zsh completion applies the styles set for one command, such as `zstyle ':completion::complete:paket:add:*' infix-match yes` or `zstyle ':completion::complete:paket:find-packages:' disable-completion yes`, to `paket` and not only to `paket.exe`
+* fix: The zsh completion completes the installed packages for `paket why` and `paket find-refs`, and after `--group`: it passed the group to `paket show-installed-packages`, which takes none
+* fix: `#r "paket:"` in F# scripts runs the local tool, and the Paket .NET tool restored in the NuGet packages folder, with the first dotnet that has a .NET runtime that the tool runs on, looking at the one that runs the script, then in `DOTNET_ROOT`, the `PATH` and the default install folders. It used to run `dotnet` from the `PATH` unless `DOTNET_HOST_PATH` was set, which failed in an IDE or an app that hosts F# Interactive without dotnet on its `PATH`. When it finds no dotnet, it asks to set `DOTNET_ROOT` or to add dotnet to the `PATH`, instead of failing to start `dotnet`, and when Paket fails, the error shows the whole command it ran
+* fix: `#r "paket:"` in F# scripts runs the `paket.dll` of the local tool that `dotnet tool restore` recorded, as `dotnet tool run` does. When there is none, it looks for the local tool in the NuGet packages folder, and then in `~/.nuget/packages`, as for the most recent Paket .NET tool restored. The NuGet packages folder is `NUGET_PACKAGES`, or else the one that `dotnet nuget locals global-packages --list` gives when run in the folder that has the tool manifest, or in the folder of the script: the `globalPackagesFolder` of the `nuget.config` files, or `~/.nuget/packages`. It looked in `NUGET_PACKAGES` or `~/.nuget/packages` only, and asked to run `dotnet tool restore` for a local tool restored elsewhere. When the local tool isn't restored, the warning or the error that says so gives the folders it looked in and the folder to run `dotnet tool restore` in
+* fix: When neither `HOME` nor `USERPROFILE` is set, `#r "paket:"` in F# scripts no longer fails with an `ArgumentNullException` while looking for a global tool, and with an empty `HOME` it no longer looks for one in the current folder
+* fix: When the tool manifest declares paket but its local tool isn't restored, `#r "paket:"` in F# scripts warns and runs a global tool, or else the most recent Paket .NET tool restored in the NuGet packages folder, instead of failing, and when it finds neither, it fails asking to run `dotnet tool restore`; it still skips a Paket installed with `--tool-path`. The Paket that runs instead may be another version: when it fails, the error ends by repeating that the local tool isn't restored, and when it succeeds, the next run runs Paket again, with the local tool once it is restored, which installs the versions written in `paket.lock` by the Paket that ran instead, as `paket install` does
+* fix: When the tool manifest says `"rollForward": true` for paket, as `dotnet tool install --allow-roll-forward` writes it, `#r "paket:"` in F# scripts runs the local tool with `dotnet --roll-forward Major`, as `dotnet tool run` does: whatever `DOTNET_ROLL_FORWARD` says, it takes the first `dotnet` that has the .NET version of the tool or a later one, and runs on a later major version when that `dotnet` lacks the one of the tool. It ran the tool as its `runtimeconfig.json` and `DOTNET_ROLL_FORWARD` said: with `DOTNET_ROLL_FORWARD` set to `Minor`, `LatestMinor` or `LatestPatch`, it failed where `dotnet paket` worked when no `dotnet` had the .NET version of the tool, such as .NET 10 for Paket 12, with `Disable` when none had the exact version it asks for, such as .NET 10.0.0, and with `LatestMajor` it ran on the latest major version of the `dotnet`
+* fix: `#r "paket:"` in F# scripts finds the local tool when the tool manifest gives its version in a form that NuGet normalizes, such as `12.0-alpha003` or `12.0.0+sha`: it looked for the tool under that form, while `dotnet tool restore` records and restores it under the normalized version, `12.0.0-alpha003` or `12.0.0`, so it took the local tool as not restored. As dotnet, it takes a manifest that gives paket a version that NuGet refuses as invalid, where it looked for the tool under that version, or ignored the paket tool when the version was empty
+* fix: `#r "paket:"` in F# scripts reads the tool manifest as JSON, as dotnet does: only the tools of `"tools"` count, the property names other than the IDs of the tools are case-sensitive, and the last `"isRoot"`, `"version"` or `"rollForward"` counts when one is written twice. As dotnet, it doesn't look for the local tool in or above a manifest that isn't JSON, which allows no comment or trailing comma, that isn't a JSON object, that has no `"isRoot"` set to `true` or `false`, whose `"tools"` isn't an object, or whose paket tool has no `"version"`: it warns and runs the Paket that runs without a manifest that declares paket, which may be another version, and fails with the reason only when it finds none; as when the local tool isn't restored, the error of that Paket repeats the reason, and its result isn't kept. It doesn't check the rest: it still reads a manifest that dotnet refuses for the `"version"` of the manifest, for another tool, or for the `"commands"` of the paket tool or a `"rollForward"` that isn't `true` or `false`, which it takes as `false`. It looked for a `"paket"` object and for `"isRoot"` anywhere in the manifest, and for the `"version"` of paket before the first `}`, without case, so that a property in a comment or the `"paket"` object of another tool when it had a `"version"` counted, an object in the paket tool hid the properties after it, and a manifest that dotnet refuses could still give the version of paket or tell whether to look above it
+* fix: `#r "paket:"` in F# scripts reads a tool manifest at the root of a drive only where dotnet does: on Windows, where any user can create a folder there, only when `DOTNET_TOOLS_ALLOW_MANIFEST_IN_ROOT` is `true` or `1`, and elsewhere unless it is set to another value. It looks for a Paket installed with `--tool-path` there, directly or in a `.paket` folder, only on the same terms. It read them everywhere, so that a manifest that another user created could choose the Paket that runs, and a `paket.exe` that another user created ran
+* fix: `paket pack` finds the output folder of an SDK project for the frameworks that the project writes otherwise than Paket names them, such as `net8.0-windows` (`net8.0-windows7.0`), `net8.0-windows10.0.19041` or `NET472`. It failed with "Unable to find Debug output path node" when the project sets no `OutputPath`, and took the `OutputPath` without the framework folder otherwise. It also read the assembly of a project that writes `NET472` in `bin/Debug/NET472`, while the SDK names the folder in lowercase, which failed on a case-sensitive file system - https://github.com/fsprojects/Paket/issues/4504
+* fix: `paket pack` skips the entries of `TargetFrameworks` that expand to blank, as a property defined outside of the project file in `$(ExtraTargetFramework) ;net8.0`, when it reads the assembly of a project: it took the first one, and failed with "Unable to find Debug output path node" or took the `OutputPath` without the framework folder
+* fix: `paket pack` finds the output folders of a project that empties `TargetFramework` next to `TargetFrameworks`, as to clear the one of Directory.Build.props: it only looked for them in the empty `TargetFramework`, and failed with "Unable to find Debug output path node" or took the `OutputPath` without the framework folder
+
+#### 12.0.0 - 2026-11-11
+
+Paket 12 only ships as the `paket` .NET tool, which needs the .NET 10 runtime: `paket.exe`, `paket.bootstrapper.exe` and Mono are no longer supported. To upgrade, install Paket as a local tool (<https://fsprojects.github.io/Paket/installation.html#Moving-from-paket-exe-and-the-bootstrapper>). To keep `paket.exe` for now, remove the `version` line from paket.dependencies and run `.paket/paket.bootstrapper.exe --self`: you get the bootstrapper of Paket 11, which stays on the latest 11.x.
+
+When the tool manifest declares paket, the restore during the builds and `#r "paket:"` in F# scripts run the local tool, before a Paket installed with `--tool-path`. Paket.Core targets net10.0 and drops its obsolete members, the command line no longer takes the syntax that Paket 5.5 replaced nor the `generate-include-scripts` and `fix-nuspec` commands, Paket no longer looks for projects in the folders whose name starts with a dot or that are links, and `paket pack --release-notes-file` reads the file with Fake.Core.ReleaseNotes 6.
+
+This release also recognizes .NET 11, supports `.slnx` solutions, moves to the NuGet client libraries 7.9, writes paket.lock faster, and fixes many issues of git dependencies and of the restore. The next `paket install` or `paket update` may rewrite some framework restrictions of paket.lock, for the OS-specific frameworks of .NET 9 to 11 and in a shorter form.
+
+* feat(BREAKING): Paket only ships as a .NET tool: `dotnet tool install paket`. `paket.exe` and `paket.bootstrapper.exe` are no longer built, and Paket no longer runs on Mono or the .NET Framework. See https://fsprojects.github.io/Paket/installation.html#Moving-from-paket-exe-and-the-bootstrapper
+* feat(BREAKING): The release and `tools/paket.exe` of the Paket package carry a `paket.exe` stub instead, so that bootstrappers older than 11.0 explain how to move on: it prints the steps and exits with code 1. To stay on `paket.exe`, move to the bootstrapper of Paket 11, which stays on the latest 11.x: remove the `version` line from paket.dependencies, then run `paket.bootstrapper.exe --self`.
+* feat(BREAKING): `Paket.Restore.targets` and `paket.targets` no longer run the bootstrapper or run `paket.exe` through mono. They find Paket installed with `--tool-path` (in `.paket` or the root), as a local tool, or on the `PATH` like a global tool. The `MonoPath` and `PaketBootStrapper*` properties are gone; the `PaketBootstrapping` target is kept, empty, for the projects that depend on it.
+* fix(BREAKING): When the tool manifest declares paket, `Paket.Restore.targets` and `paket.targets` run the local tool instead of a Paket installed with `--tool-path` in `.paket` or the root, which can be an older Paket left by the move to the .NET tool, such as the `paket.exe` or bootstrapper of Paket 11. They skip it with the warning `PAKET0001`, on every OS, which `NoWarn` can turn off. To keep running it, set `PaketExePath` to its full path
+* fix(BREAKING): When a `.config/dotnet-tools.json` or `dotnet-tools.json` up from the script declares paket, `#r "paket:"` in F# scripts runs that local tool instead of a Paket installed with `--tool-path` up from the script, which can be an older Paket such as the `paket.exe` or bootstrapper of Paket 11, and shows a warning. When the local tool isn't restored, it asks to run `dotnet tool restore` instead of running that Paket. As dotnet, it no longer looks for a manifest above an `isRoot` one
+* feat(BREAKING): Paket.Core targets net10.0 instead of netstandard2.0 and net461: the projects and scripts that reference it must target net10.0 or later, as the `paket` .NET tool already needs the .NET 10 runtime. FSharp.DependencyManager.Paket stays on netstandard2.0 - https://github.com/fsprojects/Paket/issues/4317
+* refactor(BREAKING): In Paket.Core, `Dependencies.DownloadLatestBootstrapper` and the `downloadBootstrapper` parameter of `Dependencies.Init` are removed, along with the `Releases` module, `Utils.isMonoRuntime`, `Utils.isMono`, `Utils.monoPath`, `Utils.fixArchive`, `ProcessHelper.monoArguments`, `ProcessHelper.appSettings`, `FrameworkDetection.resolveEnvironmentFramework` (replaced by `defaultScriptFramework`), `Queries.resolveEnvironmentFrameworkForScriptGeneration` and the `BootstrapperFileName`, `PaketFileName` and `GithubReleaseDownloadUrl` constants. `ProcessHelper.tryFindPath` and `findPath` take the `;`-separated paths instead of an app setting name. The `PAKET_PUSH_HTTPCLIENT` variable is gone: `paket push` always uses HttpClient.
+* refactor(BREAKING): The obsolete `InstallModel.CreateFromLibs` and `InstallModel.createFromLibs`, `InstallModel.GetLibReferences` and `PlatformMatching.getFrameworkPathPenalty` of Paket.Core are removed: use `InstallModel.CreateFromContent` and `createFromContent`, `GetLegacyReferences` or `GetCompileReferences`, and `PlatformMatching.getPathPenalty`. So is the `Fake.Globbing` module that Paket.Core carried from FAKE 4: use `Fake.IO.Globbing.Glob` of the Fake.IO.FileSystem package. So are `NuGetCache.NuGetConfig.writeNuGetConfig` and `Constants.NuGetConfigFile`, unused since the end of the project.json support
+* refactor(BREAKING): The obsolete `Dependencies.ShowOutdated` and `Dependencies.FindOutdated` overloads without the `force` parameter, `NuGet.GetLibFiles`, `NuGet.GetTargetsFiles`, `NuGet.GetAnalyzerFiles`, `InstallModel.GetReferenceFolders` and `FrameworkDetection.Extract` of Paket.Core are removed: use the overloads with `force` set to `true`, `NuGet.GetContent` with `NuGet.tryFindFolder`, `InstallModel.CompileLibFolders` and `PlatformMatching.extractPlatforms`, whose `Platforms` hold the framework. So is the `Dependencies.FixNuspecs` overload that takes the path of the `obj/*.references` file of a project: use the one that takes the `ProjectFile` and its `ReferencesFile`
+* refactor(BREAKING): The obsolete `paket generate-include-scripts` and `paket fix-nuspec` commands, and the `references-file` option of `paket fix-nuspecs`, are removed: use `paket generate-load-scripts`, and `paket fix-nuspecs files <nuspec files> project-file <project file>` as `Paket.Restore.targets` does since Paket 5.92. The `.paket/Paket.Restore.targets` of an older Paket is replaced at the next `paket install` or full `paket restore`
+* refactor(BREAKING): The paket command line no longer accepts the syntax that Paket 5.5 replaced, which it still took with a warning: the options without dashes, as in `paket add nuget Foo version 1.0`, `paket pack output bin buildconfig Debug templatefile paket.template` or `paket push file Foo.nupkg url https://example.org apikey KEY`, and the old names `--createnewbindingfiles`, `--creds-migrations` and `--references-files`. Write `paket add Foo --version 1.0`, `paket pack bin --build-config Debug --template paket.template`, `paket push Foo.nupkg --url https://example.org --api-key KEY`, `--create-new-binding-files`, `--migrate-credentials` and `--references-file` (once per file). The `.paket/paket.targets` of Paket 5.97.0 and earlier passes `--references-files`: the next `paket install` or full `paket restore` replaces it. The Ionide-Paket extension of Visual Studio Code, last updated in 2020, still passes this syntax to add, remove or update a package and to update a group
+* fix(BREAKING): Paket no longer looks for projects and `paket.template` files in the folders whose name starts with a dot, like `.devenv`, nor in the folders that are links, as `paket convert-from-nuget` already did for the solutions and NuGet files: the projects there are left out of install, restore, update, remove and pack. Until now only `.git` and `.fable` were skipped. A cyclic link, as in a Nix `.devenv` profile, no longer makes the search run forever - https://github.com/fsprojects/Paket/pull/4421
+* deps(BREAKING): `paket pack --release-notes-file` reads the file with Fake.Core.ReleaseNotes 6, in the formats described in https://fake.build/reference/fake-core-releasenotes.html: the package version is the first word of the latest header that is a whole SemVer version, so `## [1.2.3] - 2020-01-01` and `## v1.2.3 - 2020-01-01` give `2020-01-01`; pass `--version` for such headers. Prerelease versions like `1.2.3-beta.11.2` are no longer cut, and build metadata (`+sha.abc`) is kept - https://github.com/fsprojects/FAKE/pull/2686
+* feat: The release carries the `paket.targets` and `paket.bootstrapper.exe` of the latest Paket 11 release, for Paket 11.0.0 and earlier, which download them from the latest release on `auto-restore on`, `convert-from-nuget` and `init`, and for the `--self` of the bootstrappers older than 11.0
+* feat: `paket auto-restore on` writes `paket.targets` from Paket itself instead of downloading it from the latest GitHub release, so it works offline and matches the running Paket
+* feat: `paket install`, `paket restore`, and `update`, `add` and `remove` when they install rewrite an existing `.paket/paket.targets` with the one of the running Paket, unless `PAKET_SKIP_RESTORE_TARGETS` is `true`, so that a repository that turned auto-restore on with Paket 11 no longer keeps the one that runs `paket.exe` through mono outside Windows and falls back to the bootstrapper. A restore with `--project`, `--references-file` or `--only-referenced`, like the one `paket.targets` runs during a build, leaves it as it is.
+* feat: `#r "paket:"` in F# scripts finds the Paket .NET tool: installed with `--tool-path`, as a local tool of the manifest, as a global tool, or restored in the NuGet packages folder
+* feat: Recognize the .NET 11 monikers: `net11.0`, `net11.0-windows...`, `net11.0-android` and the other OS-specific ones, and `netcoreapp11.0` - https://github.com/fsprojects/Paket/pull/4439
+* feat: Add support for `.slnx` solution files - https://github.com/fsprojects/Paket/issues/4443
+* feat: `paket convert-from-nuget` now updates `.slnx` solution files, as it does `.sln` ones - https://github.com/fsprojects/Paket/issues/4443
+* perf: Faster framework restrictions: writing the lock files of large repositories takes a quarter of the time and allocates less than 40% of the memory it did - https://github.com/fsprojects/Paket/issues/4317
+* deps: Update the NuGet client libraries from 5.11 to 7.9, along with System.Net.Http.WinHttpHandler and System.Security.Cryptography.ProtectedData
+* deps: Update Argu from 6.1.1 to 6.2.5, and System.Configuration.ConfigurationManager from 4.7 to 10.0, so the `paket` tool no longer ships System.Drawing.Common 4.7 and its critical vulnerability (GHSA-rxg9-xrhp-64gj). The help of `paket update`, `paket find-packages` and `paket generate-nuspec` no longer shows their optional package ID, search text and `output` directory as required
+* fix: The conditions written in project files now list the OS-specific frameworks of .NET 9 to 11 (`net9.0-android`, `net10.0-ios`, `net11.0-macos`...), which were left out in favour of their .NET 8 counterparts
+* fix: The OS-specific frameworks of .NET 9 to 11 fall back to the previous .NET version for the same OS, as the Windows ones do: a `net11.0-android` project can use the `net10.0-android` assets and dependencies of a package
+* fix: `paket install` no longer rewrites the framework restrictions of unchanged packages in paket.lock when it saves it for another reason, such as a removed `github` file, in groups with a `framework:` line: these restrictions are written in a single, shorter form, without empty clauses like `(&& (== net10.0) (== net461))`. The restrictions of the dependencies are rewritten once at the next `paket install`, and those of the packages when their group is resolved again; they hold the same frameworks
+* fix: With MSBuild 15.8 or later, `paket.targets` skips the restore when `paket-files/paket.restore.cached` says that the last full restore, as by `paket install` or `paket restore` of all the groups and projects, was of the current `paket.lock`, instead of restoring on every build of a project without the SDK. It still restores while `paket.local` exists, when the `packages` folder is missing unless `paket.lock` has `storage: none` for all its groups, the main one included, and packages, and after it restored a project for another `paket.lock`, for a missing `packages` folder or with `paket.local`, until the next full restore
+* fix: `paket restore` no longer skips as up to date when the `packages` folder is missing, or when a restore since the last full one may have changed it: a restore of some projects or groups for another `paket.lock`, one with `paket.local` or `--force`, or a full one for another `paket.lock` that failed. A full `paket restore --force` now writes `paket-files/paket.restore.cached`
+* fix: `Paket.Restore.targets` and `paket.targets` read the closest `.config/dotnet-tools.json` and the closest `dotnet-tools.json` from the root up, instead of only the `.config/dotnet-tools.json` of the root, to know whether paket is a local tool, and only the paket tool counts, not another tool with a `paket` command
+* fix: `Paket.Restore.targets` and `paket.targets` no longer take a folder named `paket` in the root or in `.paket`, such as a project folder named `Paket` on a case-insensitive file system, for a Paket installed with `--tool-path`
+* fix: The restore no longer rewrites `.paket/Paket.Restore.targets` when only its line endings differ from the ones of Paket, as after a checkout with other line endings, which showed it as changed in git after each restore. The same goes for `.paket/paket.targets` and the other files that the restore writes
+* fix: When the restore updates `.paket/Paket.Restore.targets`, as for a new version of Paket, the file keeps its line endings instead of taking the ones of the machine that built Paket. The same goes for `.paket/paket.targets` and the other files that the restore writes
+* fix: When `#r "paket:"` in F# scripts runs the newest Paket .NET tool restored in the NuGet packages folder, as it does when it finds Paket neither installed with `--tool-path` nor as a local or global tool, it takes a release before its prereleases: with 12.0.0 and 12.0.0-alpha001 restored, it runs 12.0.0 instead of 12.0.0-alpha001
+* fix: Git dependencies restore again when the git cache doesn't have their repository yet, as on a fresh CI agent: since 11.0.0, Paket ran `git remote set-url` in the empty cache folder that its lock had created - https://github.com/fsprojects/Paket/issues/4461
+* fix: The paket-files of a git dependency are checked out when the HEAD of its git cache names a branch that is gone, as after the repository renamed its default branch, instead of failing with "bad revision 'HEAD'"
+* fix: A git dependency whose checkout failed, as for a file name too long for the file system, is cloned again at the next restore, instead of being taken for one with local changes or for an up-to-date one
+* fix: A local git dependency without a branch, whose repository has no master, gets an error that suggests giving its branch, as in `git file:///path/to/repository main`
+* fix: A process that Paket starts and that exits right away, such as a git command, the `build:` command of a git dependency or a credential provider, no longer fails with "Start of process ... failed". For a local git repository, the error showed as "Could not find hash for ..."
+* fix: Local git dependencies with a Windows path, like `git file:///C:/code/repo`, resolve again: since 11.0.0 and https://github.com/fsprojects/Paket/pull/4377, their path kept the `/` before the drive letter
+* fix: A broken git cache in `~/.paket/git/db` is set up again instead of making git change the repository of a parent folder, such as a dotfiles repository in the home folder, and the git cache works with `safe.bareRepository=explicit`
+* fix: The path of a local git repository can escape characters, like `git file:///home/me/my%20repo`, and its folder name is read from a Windows path that ends with `\` or doesn't exist yet, and from a path to the `.git` folder of the repository, like `git file:///home/me/repo/.git`. Such a path used to give an empty or a whole path as the name of the git cache and paket-files folders. A repository at the root of a file system, which has no folder name, or whose path ends with `.` or `..`, fails with an error. A folder name that holds a `%`, like `git file:///home/me/100%25`, is checked out too
+* fix: A paket-files folder of a git dependency that isn't a clone, as one committed with the project, is cloned again. Paket used to run its git commands on the repository of the project instead, and could check the dependency out over the project
+* fix: A git dependency on an annotated tag is locked at the commit of the tag, not at the tag object, which made each restore download it again. A lock file that holds the tag object still restores, and gets the commit at the next update
+* fix: Only the `.git` that ends the name of a git repository, in any case as in `Repo.GIT`, is left out of its folder name, so `git https://github.com/me/me.github.io.git` goes to `paket-files/github.com/me/me.github.io` instead of `mehub.io`. The paket-files folder of a repository with `.git` inside its name, or another case of `.git` at its end, moves. A remote URL to the `.git` folder of a repository, like `git ssh://host/home/me/repo/.git`, is named after the folder of the repository, as a local one is, instead of taking the paket-files folder of its owner
+* fix: The git cache of a repository is `~/.paket/git/db/<owner>/<project>`, so that remote repositories of the same name from two owners no longer share one, and swap its branches on each fetch. Local repositories of the same folder name still share one. Each repository is cloned again once, and `paket clear-cache` removes the old caches
+* fix: `paket convert-from-nuget` removes the `NuGet.Config`, `NuGet.targets` and `NuGet.exe` files of the root `.nuget` folder again, as well as the folder once it is empty: Paket 11.0 had stopped finding them. It reads and removes the `NuGet.Config` of the root and of the `.nuget` folder under the names NuGet looks for, `nuget.config`, `NuGet.config` or `NuGet.Config`, and the `NuGet.targets` and `NuGet.exe` of the `.nuget` folder whatever the case of their name, where Linux only found lowercase names
+* fix: `paket convert-from-nuget` converts and removes nothing through a link: it skips the projects, NuGet files and solutions of the folders that are links, with a warning for each such folder, so these projects are not converted. It leaves in place a `.nuget` folder that is a link and the solutions that are links, and skips with a warning the solutions it cannot read or update, instead of failing
+* fix: `paket convert-from-nuget` only removes the solution items of a `.sln` that are files it deletes, found by their path in any solution folder. It removed the first line naming a NuGet file of `.nuget`, even a project or a `packages.config` it kept
+* fix: `paket convert-from-nuget` keeps the non-ASCII characters of a `.sln` without a BOM, which it saved in ASCII
+* fix: `paket generate-load-scripts` keeps in the group scripts the assemblies that reference themselves, like System.Reactive 7.0, which it dropped. It also keeps, with a warning, the assemblies and packages that depend on each other, which it dropped too - https://github.com/fsprojects/Paket/issues/4458
+* fix: `paket update --no-install` no longer fails when a group has `generate_load_scripts: true` and the packages of the new paket.lock aren't all restored, as on a fresh checkout or for a package that the update adds: it leaves the load scripts to the next restore, which downloads the packages that they load - https://github.com/fsprojects/Paket/issues/2785
+* fix: `paket pack --symbols` no longer fails on a project with Compile entries without an `Include` or `Update` attribute, such as `<Compile Remove="..." />` or a Compile item definition in an `ItemDefinitionGroup`, and leaves out of the symbols package the files that a Remove names without wildcards - https://github.com/fsprojects/Paket/issues/4222
+* fix: Looking for projects no longer runs forever on a cyclic directory link, as in a Nix `.devenv` profile. `paket pack` still follows the links when it looks for template files - https://github.com/fsprojects/Paket/pull/4421 @michaelglass
+* fix: Do not warn about missing "redirects: force" for FSharp.Core in projects targeting net5.0 and later - https://github.com/fsprojects/Paket/issues/4455
+* fix: `paket install` no longer warns about missing "redirects: force" for FSharp.Core in SDK projects that take their target framework from Directory.Build.props, by inheriting it or through a property such as `$(DefaultTargetFramework)`. Paket, which doesn't read Directory.Build.props, also stops taking such a property for net10 (.NET Framework 1.0): where it needs the framework of the project, as for `framework: auto-detect` or `paket pack`, it falls back to net40, like for a project without framework - https://github.com/fsprojects/Paket/issues/4485
+* fix: The warning about the FSharp.Core binding redirects of F# projects links to an existing section of the documentation
+
+#### 12.0.0-alpha006 - 2026-11-08
+
+* fix: `paket pack --symbols` no longer fails on a project with Compile entries without an `Include` or `Update` attribute, such as `<Compile Remove="..." />` or a Compile item definition in an `ItemDefinitionGroup`, and leaves out of the symbols package the files that a Remove names without wildcards - https://github.com/fsprojects/Paket/issues/4222
+* fix: `paket update --no-install` no longer fails when a group has `generate_load_scripts: true` and the packages of the new paket.lock aren't all restored, as on a fresh checkout or for a package that the update adds: it leaves the load scripts to the next restore, which downloads the packages that they load - https://github.com/fsprojects/Paket/issues/2785
+* fix: `paket install` no longer warns about missing "redirects: force" for FSharp.Core in SDK projects that take their target framework from Directory.Build.props, by inheriting it or through a property such as `$(DefaultTargetFramework)`. Paket, which doesn't read Directory.Build.props, also stops taking such a property for net10 (.NET Framework 1.0): where it needs the framework of the project, as for `framework: auto-detect` or `paket pack`, it falls back to net40, like for a project without framework - https://github.com/fsprojects/Paket/issues/4485
+
+#### 12.0.0-alpha005 - 2026-11-07
+
+* fix: Git dependencies restore again when the git cache doesn't have their repository yet, as on a fresh CI agent: since 11.0.0, Paket ran `git remote set-url` in the empty cache folder that its lock had created - https://github.com/fsprojects/Paket/issues/4461
+* fix: The paket-files of a git dependency are checked out when the HEAD of its git cache names a branch that is gone, as after the repository renamed its default branch, instead of failing with "bad revision 'HEAD'"
+* fix: A git dependency whose checkout failed, as for a file name too long for the file system, is cloned again at the next restore, instead of being taken for one with local changes or for an up-to-date one
+* fix: A local git dependency without a branch, whose repository has no master, gets an error that suggests giving its branch, as in `git file:///path/to/repository main`
+* fix: A process that Paket starts and that exits right away, such as a git command, the `build:` command of a git dependency or a credential provider, no longer fails with "Start of process ... failed". For a local git repository, the error showed as "Could not find hash for ..."
+* fix: Local git dependencies with a Windows path, like `git file:///C:/code/repo`, resolve again: since 11.0.0 and https://github.com/fsprojects/Paket/pull/4377, their path kept the `/` before the drive letter
+* fix: A broken git cache in `~/.paket/git/db` is set up again instead of making git change the repository of a parent folder, such as a dotfiles repository in the home folder, and the git cache works with `safe.bareRepository=explicit`
+* fix: The path of a local git repository can escape characters, like `git file:///home/me/my%20repo`, and its folder name is read from a Windows path that ends with `\` or doesn't exist yet, and from a path to the `.git` folder of the repository, like `git file:///home/me/repo/.git`. Such a path used to give an empty or a whole path as the name of the git cache and paket-files folders. A repository at the root of a file system, which has no folder name, or whose path ends with `.` or `..`, fails with an error. A folder name that holds a `%`, like `git file:///home/me/100%25`, is checked out too
+* fix: A paket-files folder of a git dependency that isn't a clone, as one committed with the project, is cloned again. Paket used to run its git commands on the repository of the project instead, and could check the dependency out over the project
+* fix: A git dependency on an annotated tag is locked at the commit of the tag, not at the tag object, which made each restore download it again. A lock file that holds the tag object still restores, and gets the commit at the next update
+* fix: Only the `.git` that ends the name of a git repository, in any case as in `Repo.GIT`, is left out of its folder name, so `git https://github.com/me/me.github.io.git` goes to `paket-files/github.com/me/me.github.io` instead of `mehub.io`. The paket-files folder of a repository with `.git` inside its name, or another case of `.git` at its end, moves. A remote URL to the `.git` folder of a repository, like `git ssh://host/home/me/repo/.git`, is named after the folder of the repository, as a local one is, instead of taking the paket-files folder of its owner
+* fix: The git cache of a repository is `~/.paket/git/db/<owner>/<project>`, so that remote repositories of the same name from two owners no longer share one, and swap its branches on each fetch. Local repositories of the same folder name still share one. Each repository is cloned again once, and `paket clear-cache` removes the old caches
+* fix: `paket install` no longer rewrites the framework restrictions of unchanged packages in paket.lock when it saves it for another reason, such as a removed `github` file, in groups with a `framework:` line: these restrictions are written in a single, shorter form, without empty clauses like `(&& (== net10.0) (== net461))`. The restrictions of the dependencies are rewritten once at the next `paket install`, and those of the packages when their group is resolved again; they hold the same frameworks
+* fix: The restore no longer rewrites `.paket/Paket.Restore.targets` when only its line endings differ from the ones of Paket, as after a checkout with other line endings, which showed it as changed in git after each restore. The same goes for `.paket/paket.targets` and the other files that the restore writes
+* fix: When the restore updates `.paket/Paket.Restore.targets`, as for a new version of Paket, the file keeps its line endings instead of taking the ones of the machine that built Paket. The same goes for `.paket/paket.targets` and the other files that the restore writes
+
+#### 12.0.0-alpha004 - 2026-11-01
+
+* deps(BREAKING): `paket pack --release-notes-file` reads the file with Fake.Core.ReleaseNotes 6, in the formats described in https://fake.build/reference/fake-core-releasenotes.html: the package version is the first word of the latest header that is a whole SemVer version, so `## [1.2.3] - 2020-01-01` and `## v1.2.3 - 2020-01-01` give `2020-01-01`; pass `--version` for such headers. Prerelease versions like `1.2.3-beta.11.2` are no longer cut, and build metadata (`+sha.abc`) is kept - https://github.com/fsprojects/FAKE/pull/2686
+* fix: Looking for projects no longer runs forever on a cyclic directory link, as in a Nix `.devenv` profile. `paket pack` still follows the links when it looks for template files - https://github.com/fsprojects/Paket/pull/4421 @michaelglass
+* fix(BREAKING): Paket no longer looks for projects and `paket.template` files in the folders whose name starts with a dot, like `.devenv`, nor in the folders that are links, as `paket convert-from-nuget` already did for the solutions and NuGet files: the projects there are left out of install, restore, update, remove and pack. Until now only `.git` and `.fable` were skipped. A cyclic link, as in a Nix `.devenv` profile, no longer makes the search run forever - https://github.com/fsprojects/Paket/pull/4421
+* refactor(BREAKING): The obsolete `InstallModel.CreateFromLibs` and `InstallModel.createFromLibs`, `InstallModel.GetLibReferences` and `PlatformMatching.getFrameworkPathPenalty` of Paket.Core are removed: use `InstallModel.CreateFromContent` and `createFromContent`, `GetLegacyReferences` or `GetCompileReferences`, and `PlatformMatching.getPathPenalty`. So is the `Fake.Globbing` module that Paket.Core carried from FAKE 4: use `Fake.IO.Globbing.Glob` of the Fake.IO.FileSystem package. So are `NuGetCache.NuGetConfig.writeNuGetConfig` and `Constants.NuGetConfigFile`, unused since the end of the project.json support
+* fix: The warning about the FSharp.Core binding redirects of F# projects links to an existing section of the documentation
+* deps: Update Argu from 6.1.1 to 6.2.5, and System.Configuration.ConfigurationManager from 4.7 to 10.0, so the `paket` tool no longer ships System.Drawing.Common 4.7 and its critical vulnerability (GHSA-rxg9-xrhp-64gj). The help of `paket update`, `paket find-packages` and `paket generate-nuspec` no longer shows their optional package ID, search text and `output` directory as required
+
+#### 12.0.0-alpha003 - 2026-10-26
+
+* feat(BREAKING): Paket.Core targets net10.0 instead of netstandard2.0: the projects and scripts that reference it must target net10.0 or later, as the `paket` .NET tool already needs the .NET 10 runtime. FSharp.DependencyManager.Paket stays on netstandard2.0 - https://github.com/fsprojects/Paket/issues/4317
+* deps: Update the NuGet client libraries from 5.11 to 7.9, along with System.Net.Http.WinHttpHandler and System.Security.Cryptography.ProtectedData
+* perf: Faster framework restrictions: writing the lock files of large repositories takes a quarter of the time and allocates less than 40% of the memory it did - https://github.com/fsprojects/Paket/issues/4317
+* feat: `paket convert-from-nuget` now updates `.slnx` solution files, as it does `.sln` ones - https://github.com/fsprojects/Paket/issues/4443
+* fix: `paket convert-from-nuget` removes the `NuGet.Config`, `NuGet.targets` and `NuGet.exe` files of the root `.nuget` folder again, as well as the folder once it is empty: Paket 11.0 had stopped finding them. It reads and removes the `NuGet.Config` of the root and of the `.nuget` folder under the names NuGet looks for, `nuget.config`, `NuGet.config` or `NuGet.Config`, and the `NuGet.targets` and `NuGet.exe` of the `.nuget` folder whatever the case of their name, where Linux only found lowercase names
+* fix: `paket convert-from-nuget` converts and removes nothing through a link: it skips the projects, NuGet files and solutions of the folders that are links, with a warning for each such folder, so these projects are not converted. It leaves in place a `.nuget` folder that is a link and the solutions that are links, and skips with a warning the solutions it cannot read or update, instead of failing
+* fix: `paket convert-from-nuget` only removes the solution items of a `.sln` that are files it deletes, found by their path in any solution folder. It removed the first line naming a NuGet file of `.nuget`, even a project or a `packages.config` it kept
+* fix: `paket convert-from-nuget` keeps the non-ASCII characters of a `.sln` without a BOM, which it saved in ASCII
+* fix: `paket generate-load-scripts` keeps in the group scripts the assemblies that reference themselves, like System.Reactive 7.0, which it dropped. It also keeps, with a warning, the assemblies and packages that depend on each other, which it dropped too - https://github.com/fsprojects/Paket/issues/4458
+
+#### 12.0.0-alpha002 - 2026-10-17
+
+* feat: Add support for `.slnx` solution files - https://github.com/fsprojects/Paket/issues/4443
+* fix: Do not warn about missing "redirects: force" for FSharp.Core in projects targeting net5.0 and later - https://github.com/fsprojects/Paket/issues/4455
+
+#### 12.0.0-alpha001 - 2026-10-11
+
+Paket 12 only ships as the `paket` .NET tool, which needs the .NET 10 runtime: `paket.exe`, `paket.bootstrapper.exe` and Mono are no longer supported. To upgrade, install Paket as a local tool (`dotnet new tool-manifest` if the repository has none, then `dotnet tool install paket`), delete `.paket/paket.exe` and `.paket/paket.bootstrapper.exe`, call `dotnet paket` instead of `.paket/paket.exe` in your build scripts, and run `dotnet paket auto-restore on` again if you use auto-restore. The steps are detailed in <https://fsprojects.github.io/Paket/installation.html#Moving-from-paket-exe-and-the-bootstrapper>. To keep `paket.exe` for now, remove the `version` line from paket.dependencies and run `.paket/paket.bootstrapper.exe --self`: you get the bootstrapper of Paket 11, which stays on the latest 11.x.
+
+This release also recognizes .NET 11 and fixes the OS-specific frameworks of .NET 9 to 11 (`net9.0-android`, `net10.0-ios`...), so the next `paket update` may rewrite some framework restrictions in paket.lock.
+
+* feat(BREAKING): Paket only ships as a .NET tool: `dotnet tool install paket`. `paket.exe` and `paket.bootstrapper.exe` are no longer built, and Paket no longer runs on Mono or the .NET Framework. See https://fsprojects.github.io/Paket/installation.html#Moving-from-paket-exe-and-the-bootstrapper
+* feat(BREAKING): The release and `tools/paket.exe` of the Paket package carry a `paket.exe` stub instead, so that bootstrappers older than 11.0 explain how to move on: it prints the steps and exits with code 1. To stay on `paket.exe`, move to the bootstrapper of Paket 11, which stays on the latest 11.x: remove the `version` line from paket.dependencies, then run `paket.bootstrapper.exe --self`.
+* feat(BREAKING): `Paket.Restore.targets` and `paket.targets` no longer run the bootstrapper or run `paket.exe` through mono. They find Paket installed with `--tool-path` (in `.paket` or the root), as a local tool, or on the `PATH` like a global tool. The `MonoPath` and `PaketBootStrapper*` properties are gone; the `PaketBootstrapping` target is kept, empty, for the projects that depend on it.
+* refactor(BREAKING): Paket.Core targets netstandard2.0 only. `Dependencies.DownloadLatestBootstrapper` and the `downloadBootstrapper` parameter of `Dependencies.Init` are removed, along with the `Releases` module, `Utils.isMonoRuntime`, `Utils.isMono`, `Utils.monoPath`, `Utils.fixArchive`, `ProcessHelper.monoArguments`, `ProcessHelper.appSettings`, `FrameworkDetection.resolveEnvironmentFramework` (replaced by `defaultScriptFramework`), `Queries.resolveEnvironmentFrameworkForScriptGeneration` and the `BootstrapperFileName`, `PaketFileName` and `GithubReleaseDownloadUrl` constants. `ProcessHelper.tryFindPath` and `findPath` take the `;`-separated paths instead of an app setting name. The `PAKET_PUSH_HTTPCLIENT` variable is gone: `paket push` always uses HttpClient.
+* feat: The release carries the `paket.targets` and `paket.bootstrapper.exe` of the latest Paket 11 release, for Paket 11.0.0 and earlier, which download them from the latest release on `auto-restore on`, `convert-from-nuget` and `init`, and for the `--self` of the bootstrappers older than 11.0
+* feat: `paket auto-restore on` writes `paket.targets` from Paket itself instead of downloading it from the latest GitHub release, so it works offline and matches the running Paket
+* feat: `#r "paket:"` in F# scripts finds the Paket .NET tool: installed with `--tool-path`, as a local tool of the manifest, as a global tool, or restored in the NuGet packages folder
+* feat: Recognize the .NET 11 monikers: `net11.0`, `net11.0-windows...`, `net11.0-android` and the other OS-specific ones, and `netcoreapp11.0` - https://github.com/fsprojects/Paket/pull/4439
+* fix: The conditions written in project files now list the OS-specific frameworks of .NET 9 to 11 (`net9.0-android`, `net10.0-ios`, `net11.0-macos`...), which were left out in favour of their .NET 8 counterparts
+* fix: The OS-specific frameworks of .NET 9 to 11 fall back to the previous .NET version for the same OS, as the Windows ones do: a `net11.0-android` project can use the `net10.0-android` assets and dependencies of a package
+
+#### 11.0.1 - 2026-10-11
+
+* `paket auto-restore on` and `paket convert-from-nuget` download `paket.targets` from the latest Paket 11 release up to the running version instead of the latest GitHub release, so that they keep working once 12.0 ships; so does `paket.exe` for `paket.bootstrapper.exe`, which it also downloads on `paket init`
+* The bootstrapper, when it downloads from GitHub, now finds the latest 11.x release once 12.0 ships, for `paket.exe` and for `--self`, instead of staying on 11.0.0
+* The `paket` .NET tool now honours `no_proxy` and the system proxy settings, as `paket.exe` already did; as in curl, a `no_proxy` entry matches the host and its subdomains
+
+#### 11.0.0 - 2026-10-05
+
+* DEPRECATION: `paket.exe` and `paket.bootstrapper.exe` are deprecated and will no longer be published from Paket 12.0 onwards. The `paket` .NET tool becomes the only supported way to run Paket: `dotnet tool install paket`. Both binaries now print a notice on every run unless `-s` is passed.
+* The bootstrapper shipped with this release never resolves a version past 11.x, so it keeps working once 12.0 ships without a `paket.exe` asset instead of failing the build. An explicitly pinned version is unaffected.
+* Upgrade to .NET 10: SDK 10.0.400 and target frameworks from net9 to net10.0. The `paket` .NET tool now requires the .NET 10 runtime; the merged `paket.exe` still targets net461.
+* Allow a whole `source` line in paket.dependencies to come from an environment variable (`source %FEED_URL%`) - https://github.com/fsprojects/Paket/pull/4374
+* Fall back to User/Machine scoped environment variables in paket.dependencies - https://github.com/fsprojects/Paket/pull/4406
+* Parse `native0.0` as a valid TFM, removing the "Could not detect any platforms" warning for packages such as Microsoft.NET.Test.Sdk - https://github.com/fsprojects/Paket/pull/4323
+* Recognize the `netcoreapp6.0` to `netcoreapp10.0` monikers when detecting platforms - https://github.com/fsprojects/Paket/issues/4239
+* Prefer the MSBuild `PackageId` property when resolving the pack id - https://github.com/fsprojects/Paket/pull/4360
+* Read the `Package`-prefixed metadata of SDK-style projects (`PackageReleaseNotes`, `PackageProjectUrl`, `PackageIconUrl`, `PackageLicenseExpression`, `PackageLicenseUrl`) in `paket pack` - https://github.com/fsprojects/Paket/issues/3603
+* Forward NoWarn/TreatWarningsAsErrors/WarningsAsErrors to PackTask - https://github.com/fsprojects/Paket/pull/4393
+* Warn when `paket pack` finds no template files - https://github.com/fsprojects/Paket/pull/4384
+* Warn on unknown option values in paket.dependencies - https://github.com/fsprojects/Paket/pull/4386
+* Warn when an F# project references FSharp.Core without `redirects: force` - https://github.com/fsprojects/Paket/pull/4394
+* Improve the error message when a package is missing from paket.lock - https://github.com/fsprojects/Paket/pull/4365
+* Distinguish "package not found" from real conflicts in resolver errors - https://github.com/fsprojects/Paket/pull/4408
+* Invalidate the per-project restore skip when paket.lock content changes - https://github.com/fsprojects/Paket/pull/4334
+* Fix restore cache not regenerating deleted `.paket/load` scripts - https://github.com/fsprojects/Paket/pull/4363
+* Preserve the position of the Paket.Restore.targets import in project files - https://github.com/fsprojects/Paket/pull/4364
+* Fix `dotnet pack --include-symbols` failing because of multiple nuspec files - https://github.com/fsprojects/Paket/pull/4367
+* Fix `exclude` directive not suppressing build targets/props import - https://github.com/fsprojects/Paket/pull/4368
+* Filter non-DLL files from the analyzers folder to prevent MSBuild breakage - https://github.com/fsprojects/Paket/pull/4379
+* Fix `paket remove` not removing clitool packages from paket.dependencies - https://github.com/fsprojects/Paket/pull/4405
+* Fix tab characters in paket.dependencies causing resolution failure - https://github.com/fsprojects/Paket/pull/4398
+* Strip inline comments from framework/restriction lines in paket.dependencies - https://github.com/fsprojects/Paket/pull/4414
+* Fix inconsistent `~> LOCKEDVERSION` range for short version strings - https://github.com/fsprojects/Paket/pull/4416
+* Fix local git dependency version restriction failure - https://github.com/fsprojects/Paket/pull/4390
+* Fix intermittent git dependency restore failures via cross-process locking - https://github.com/fsprojects/Paket/pull/4407
+* Fix local `file:///` git URL handling to preserve the absolute path slash - https://github.com/fsprojects/Paket/pull/4377
+* Prevent git subprocess hangs on non-interactive build agents - https://github.com/fsprojects/Paket/pull/4357
+* Prevent home directory deletion from a malformed github/git source spec - https://github.com/fsprojects/Paket/pull/4389
+* Fix unquoted local NuGet source paths containing spaces - https://github.com/fsprojects/Paket/pull/4354
+* Fix local NuGet source not recognizing `.symbols.nupkg` packages - https://github.com/fsprojects/Paket/pull/4388
+* Fix createRelativePath mangling paths with special characters (#, %, &) - https://github.com/fsprojects/Paket/pull/4359
+* Skip dot folders (e.g. `.localhistory`, `.git`) when scanning for files - https://github.com/fsprojects/Paket/pull/4358
+* Treat a missing `Dependencies` node in OData feeds (e.g. Artifactory) as no dependencies - https://github.com/fsprojects/Paket/pull/4373
+* Fix credential lookup for `www.nuget.org` / `nuget.org` mismatch - https://github.com/fsprojects/Paket/pull/4418
+* Fix trailing slash mismatch in credential/token source lookup - https://github.com/fsprojects/Paket/pull/4369
+* Fix `add-credentials` failing when input is redirected (Git Bash) - https://github.com/fsprojects/Paket/pull/4370
+* Fix NO_PROXY wildcard entries not matching subdomains - https://github.com/fsprojects/Paket/pull/4392
+* Fix bootstrapper unconditionally forcing the console foreground color - https://github.com/fsprojects/Paket/pull/4385
+* Remove msbuild.exe lookup that crashed after RoslynTools.MSBuild removal - https://github.com/fsprojects/Paket/pull/4330
+* Reduced memory allocations in ProjectFile.findInsertSpot - https://github.com/fsprojects/Paket/pull/4322
+* Bump Newtonsoft.Json and Mono.Cecil, pin System.Formats.Asn1 to a patched version (CVE-2024-38095) - https://github.com/fsprojects/Paket/pull/4362 https://github.com/fsprojects/Paket/pull/4409
+* Fix paket pack on Linux and macOS for projects using group conditions, where the second condition was run as a shell command of its own
+
+#### 11.0.0-alpha004 - 2026-10-05
+
+* DEPRECATION: `paket.exe` and `paket.bootstrapper.exe` are deprecated and will no longer be published from Paket 12.0 onwards. The `paket` .NET tool becomes the only supported way to run Paket: `dotnet tool install paket`. Both binaries now print a notice on every run unless `-s` is passed.
+* The bootstrapper shipped with this release never resolves a version past 11.x, so it keeps working once 12.0 ships without a `paket.exe` asset instead of failing the build. An explicitly pinned version is unaffected.
+
+#### 11.0.0-alpha003 - 2026-09-27
+* Attempt to republish now package permissions are in place
+
+#### 11.0.0-alpha001 - 2026-09-12
+* Fix NuGet package publication from the Windows release workflow
+* Automate GitHub and NuGet releases from RELEASE_NOTES.md using NuGet trusted publishing - https://github.com/fsprojects/Paket/pull/4436
+* Upgrade to .NET 10: SDK 10.0.400 and target frameworks from net9 to net10.0. The `paket` .NET tool now requires the .NET 10 runtime; the merged `paket.exe` still targets net461.
+* Allow a whole `source` line in paket.dependencies to come from an environment variable (`source %FEED_URL%`) - https://github.com/fsprojects/Paket/pull/4374
+* Fall back to User/Machine scoped environment variables in paket.dependencies - https://github.com/fsprojects/Paket/pull/4406
+* Parse `native0.0` as a valid TFM, removing the "Could not detect any platforms" warning for packages such as Microsoft.NET.Test.Sdk - https://github.com/fsprojects/Paket/pull/4323
+* Recognize the `netcoreapp6.0` to `netcoreapp10.0` monikers when detecting platforms - https://github.com/fsprojects/Paket/issues/4239
+* Prefer the MSBuild `PackageId` property when resolving the pack id - https://github.com/fsprojects/Paket/pull/4360
+* Read the `Package`-prefixed metadata of SDK-style projects (`PackageReleaseNotes`, `PackageProjectUrl`, `PackageIconUrl`, `PackageLicenseExpression`, `PackageLicenseUrl`) in `paket pack` - https://github.com/fsprojects/Paket/issues/3603
+* Forward NoWarn/TreatWarningsAsErrors/WarningsAsErrors to PackTask - https://github.com/fsprojects/Paket/pull/4393
+* Warn when `paket pack` finds no template files - https://github.com/fsprojects/Paket/pull/4384
+* Warn on unknown option values in paket.dependencies - https://github.com/fsprojects/Paket/pull/4386
+* Warn when an F# project references FSharp.Core without `redirects: force` - https://github.com/fsprojects/Paket/pull/4394
+* Improve the error message when a package is missing from paket.lock - https://github.com/fsprojects/Paket/pull/4365
+* Distinguish "package not found" from real conflicts in resolver errors - https://github.com/fsprojects/Paket/pull/4408
+* Invalidate the per-project restore skip when paket.lock content changes - https://github.com/fsprojects/Paket/pull/4334
+* Fix restore cache not regenerating deleted `.paket/load` scripts - https://github.com/fsprojects/Paket/pull/4363
+* Preserve the position of the Paket.Restore.targets import in project files - https://github.com/fsprojects/Paket/pull/4364
+* Fix `dotnet pack --include-symbols` failing because of multiple nuspec files - https://github.com/fsprojects/Paket/pull/4367
+* Fix `exclude` directive not suppressing build targets/props import - https://github.com/fsprojects/Paket/pull/4368
+* Filter non-DLL files from the analyzers folder to prevent MSBuild breakage - https://github.com/fsprojects/Paket/pull/4379
+* Fix `paket remove` not removing clitool packages from paket.dependencies - https://github.com/fsprojects/Paket/pull/4405
+* Fix tab characters in paket.dependencies causing resolution failure - https://github.com/fsprojects/Paket/pull/4398
+* Strip inline comments from framework/restriction lines in paket.dependencies - https://github.com/fsprojects/Paket/pull/4414
+* Fix inconsistent `~> LOCKEDVERSION` range for short version strings - https://github.com/fsprojects/Paket/pull/4416
+* Fix local git dependency version restriction failure - https://github.com/fsprojects/Paket/pull/4390
+* Fix intermittent git dependency restore failures via cross-process locking - https://github.com/fsprojects/Paket/pull/4407
+* Fix local `file:///` git URL handling to preserve the absolute path slash - https://github.com/fsprojects/Paket/pull/4377
+* Prevent git subprocess hangs on non-interactive build agents - https://github.com/fsprojects/Paket/pull/4357
+* Prevent home directory deletion from a malformed github/git source spec - https://github.com/fsprojects/Paket/pull/4389
+* Fix unquoted local NuGet source paths containing spaces - https://github.com/fsprojects/Paket/pull/4354
+* Fix local NuGet source not recognizing `.symbols.nupkg` packages - https://github.com/fsprojects/Paket/pull/4388
+* Fix createRelativePath mangling paths with special characters (#, %, &) - https://github.com/fsprojects/Paket/pull/4359
+* Skip dot folders (e.g. `.localhistory`, `.git`) when scanning for files - https://github.com/fsprojects/Paket/pull/4358
+* Treat a missing `Dependencies` node in OData feeds (e.g. Artifactory) as no dependencies - https://github.com/fsprojects/Paket/pull/4373
+* Fix credential lookup for `www.nuget.org` / `nuget.org` mismatch - https://github.com/fsprojects/Paket/pull/4418
+* Fix trailing slash mismatch in credential/token source lookup - https://github.com/fsprojects/Paket/pull/4369
+* Fix `add-credentials` failing when input is redirected (Git Bash) - https://github.com/fsprojects/Paket/pull/4370
+* Fix NO_PROXY wildcard entries not matching subdomains - https://github.com/fsprojects/Paket/pull/4392
+* Fix bootstrapper unconditionally forcing the console foreground color - https://github.com/fsprojects/Paket/pull/4385
+* Remove msbuild.exe lookup that crashed after RoslynTools.MSBuild removal - https://github.com/fsprojects/Paket/pull/4330
+* Reduced memory allocations in ProjectFile.findInsertSpot - https://github.com/fsprojects/Paket/pull/4322
+* Bump Newtonsoft.Json and Mono.Cecil, pin System.Formats.Asn1 to a patched version (CVE-2024-38095) - https://github.com/fsprojects/Paket/pull/4362 https://github.com/fsprojects/Paket/pull/4409
+* Fix paket pack on Linux and macOS for projects using group conditions, where the second condition was run as a shell command of its own
+
 #### 10.3.1 - 2026-01-20
 * REVERT: https://github.com/fsprojects/Paket/pull/4284
 
@@ -937,7 +1212,7 @@
 * USABILITY: Better error message when references file parsing fails
 
 #### 5.5.0 - 2017-07-07
-* Support for dotnet cli tools with clitools keyword in paket.dependencies - https://fsprojects.github.io/Paket/nuget-dependencies.html#Special-case-dotnet-cli-tools
+* Support for dotnet cli tools with clitools keyword in paket.dependencies - https://fsprojects.github.io/Paket/nuget-dependencies.html#Special-case-CLI-tools
 * GNU-compatible command line - https://github.com/fsprojects/Paket/pull/2429
 * Add Tizen framework (v3 and v4) - https://github.com/fsprojects/Paket/pull/2492
 * USABILITY: find-package-versions now includes default source to match behavior of find-packages - https://github.com/fsprojects/Paket/pull/2493
@@ -1104,7 +1379,7 @@
 * Reorganized resolver - https://github.com/fsprojects/Paket/pull/2039
 * USABILITY: Added option to have paket restore fail on check failure - https://github.com/fsprojects/Paket/pull/1963
 * USABILITY: Collect multiple install errors before failing - https://github.com/fsprojects/Paket/pull/2177
-* Generate load scripts on install abidding to new paket.dependencies option - https://fsprojects.github.io/Paket/dependencies-file.html#Generate-load-scripts
+* Generate load scripts on install abidding to new paket.dependencies option - https://fsprojects.github.io/Paket/dependencies-file.html#Load-script-generation
 
 #### 3.37.0 - 2017-03-15
 * BUGFIX: auto-detect no longer causes Out of sync warning - https://github.com/fsprojects/Paket/issues/2096
@@ -1261,7 +1536,7 @@
 * BUGFIX: Async cache fix in multi-thread-environment for GitHub downloads - https://github.com/fsprojects/Paket/pull/1880
 
 #### 3.16.0 - 2016-08-24
-* Allow to use github access token from environment variable for github dependencies - http://fsprojects.github.io/Paket/github-dependencies.html#Using-a-GitHub-auth-key-from-environment-variable
+* Allow to use github access token from environment variable for github dependencies - http://fsprojects.github.io/Paket/github-dependencies.html#Using-a-GitHub-authentication-key-from-environment-variable
 * BUGFIX: Look for OutDir in .vcxproj - https://github.com/fsprojects/Paket/issues/1870
 * USABILITY: Skip invalid meta-data in cpp projects - https://github.com/fsprojects/Paket/issues/1870
 * USABILITY: Add better tracing during resolve - https://github.com/fsprojects/Paket/issues/1871
@@ -1371,7 +1646,7 @@
 
 #### 3.0.0 - 2016-06-15
 * Allow to reference git repositories - http://fsprojects.github.io/Paket/git-dependencies.html
-* Allow to run build commands on git repositories - http://fsprojects.github.io/Paket/git-dependencies.html#Running-a-build-in-git-repositories
+* Allow to run build commands on git repositories - http://fsprojects.github.io/Paket/git-dependencies.html#Running-a-build-in-Git-repositories
 * Allow to use git repositories as NuGet source - http://fsprojects.github.io/Paket/git-dependencies.html#Using-Git-repositories-as-NuGet-source
 * Allow to override package sources in paket.local - http://fsprojects.github.io/Paket/local-file.html http://theimowski.com/blog/2016/05-19-paket-workflow-for-testing-new-nuget-package-before-release/index.html
 * NEW COMMAND: "paket generate-include-scripts" creates package include scripts for F# Interactive - http://fsprojects.github.io/Paket/paket-generate-include-scripts.html
@@ -1484,7 +1759,7 @@
 * Fix resolver bug spotted by property based testing - https://github.com/fsprojects/Paket/issues/1524
 
 #### 2.54.0 - 2016-03-21
-* It's possible to influence the CopyToOutputDirectory property for content references in project files - http://fsprojects.github.io/Paket/nuget-dependencies.html#CopyToOutputDirectory-settings
+* It's possible to influence the CopyToOutputDirectory property for content references in project files - http://fsprojects.github.io/Paket/nuget-dependencies.html#Controlling-whether-content-files-should-be-copied-to-the-output-directory-during-build
 * BUGFIX: Fix regression where paket skipped packages with name ending in lib - https://github.com/fsprojects/Paket/issues/1531
 * USABILITY: Unknown package settings are now reported
 * USABILITY: Improve warning text on conflict - https://github.com/fsprojects/Paket/pull/1530
@@ -1551,7 +1826,7 @@
 * USABILITY: Show warning if a dependency is installed for wrong target framework - https://github.com/fsprojects/Paket/pull/1445
 
 #### 2.48.0 - 2016-01-28
-* New lowest_matching option that allows to use lowest matching version of direct dependencies - http://fsprojects.github.io/Paket/dependencies-file.html#Lowest-matching-option
+* New lowest_matching option that allows to use lowest matching version of direct dependencies - http://fsprojects.github.io/Paket/dependencies-file.html#Resolver-strategy-for-direct-dependencies
 * BUGFIX: Fix convert-from-nuget command - https://github.com/fsprojects/Paket/pull/1437
 * BUGFIX: paket pack with enabled include-referenced-projects flag doesn't throwh NRE - https://github.com/fsprojects/Paket/issues/1434
 * BUGFIX: Fixed pack package dependencies for dependent projects - https://github.com/fsprojects/Paket/issues/1429
@@ -1749,7 +2024,7 @@
 * USABILITY: Improved paket's conflict reporting during resolution time - https://github.com/fsprojects/Paket/pull/1168
 
 #### 2.17.0 - 2015-10-24
-* Global "oldest matching version" resolver strategy option - http://fsprojects.github.io/Paket/dependencies-file.html#Strategy-option
+* Global "oldest matching version" resolver strategy option - http://fsprojects.github.io/Paket/dependencies-file.html#Resolver-strategy-for-transitive-dependencies
 * Convert-from-nuget and simplify commands simplify framework restrictions if possible - https://github.com/fsprojects/Paket/pull/1159
 * BUGFIX: Queries every NuGet feed in parallel and combines the results - https://github.com/fsprojects/Paket/pull/1163
 * USABILITY: Give better error message when a file can't be found on a github repo - https://github.com/fsprojects/Paket/issues/1162
@@ -1805,11 +2080,11 @@
 * COSMETICS: Do not write unnecessary framework restrictions into paket.lock
 
 #### 2.7.0 - 2015-10-02
-* Support for private GitHub repos - http://fsprojects.github.io/Paket/github-dependencies.html#Referencing-a-private-github-repository
+* Support for private GitHub repos - http://fsprojects.github.io/Paket/github-dependencies.html#Referencing-a-private-GitHub-repository
 * BUGFIX: Find the mono binary on OSX 10.11 - https://github.com/fsprojects/Paket/pull/1103
 
 #### 2.6.0 - 2015-10-01
-* Allow "content:once" as a package setting - http://fsprojects.github.io/Paket/nuget-dependencies.html#No-content-option
+* Allow "content:once" as a package setting - http://fsprojects.github.io/Paket/nuget-dependencies.html#Controlling-whether-content-files-should-be-copied-to-the-project
 * BUGFIX: Don't add -prerelease to nuspec dependency nodes for project references - https://github.com/fsprojects/Paket/issues/1102
 * BUGFIX: Do not create prerelease identifiers for transitive dependencies - https://github.com/fsprojects/Paket/issues/1099
 * PERFORMANCE: Do not parse remote dependencies file twice - https://github.com/fsprojects/Paket/issues/1101
@@ -1840,7 +2115,7 @@
 
 #### 2.3.0 - 2015-09-21
 * Binding redirects from target platform only - https://github.com/fsprojects/Paket/pull/1070
-* Allow to enable redirects per package - http://fsprojects.github.io/Paket/nuget-dependencies.html#redirects-settings
+* Allow to enable redirects per package - http://fsprojects.github.io/Paket/nuget-dependencies.html#Controlling-assembly-binding-redirects
 * BUGFIX: Install command without a lockfile failed when using groups - https://github.com/fsprojects/Paket/issues/1067
 * BUGFIX: Only create packages.config entries for referenced packages - https://github.com/fsprojects/Paket/issues/1065
 * BUGFIX: Paket update added an app.config to every project - https://github.com/fsprojects/Paket/issues/1068
@@ -2233,7 +2508,7 @@
 
 #### 0.26.0 - 2015-01-31
 * Allow to opt-out of old frameworks in `paket.dependencies` - http://fsprojects.github.io/Paket/nuget-dependencies.html#Framework-restrictions
-* Allow `copy_local` settings in `paket.references` - http://fsprojects.github.io/Paket/references-files.html#copy_local-settings
+* Allow `copy_local` settings in `paket.references` - http://fsprojects.github.io/Paket/references-files.html#Overriding-settings-from
 * COSMETICS: `paket.lock` beautification for HTTP specs - https://github.com/fsprojects/Paket/pull/571
 
 #### 0.25.0 - 2015-01-25
@@ -2302,7 +2577,7 @@
 #### 0.20.0 - 2014-12-29
 * `paket install` performs a selective update based on the changes in the dependencies file - http://fsprojects.github.io/Paket/lock-file.html#Performing-updates
 * Paket.exe acquires a lock for all write processes - https://github.com/fsprojects/Paket/pull/469
-* New command to add credentials - http://fsprojects.github.io/Paket/paket-config.html#Add-credentials
+* New command to add credentials - http://fsprojects.github.io/Paket/paket-config.html#Adding-credentials
 * Smarter conditional NuGet dependencies - https://github.com/fsprojects/Paket/pull/462
 * If environment auth variables are empty a fallback to the config is used- https://github.com/fsprojects/Paket/pull/459
 * Better handling for multiple files from same GitHub repository - https://github.com/fsprojects/Paket/pull/451
@@ -2375,7 +2650,7 @@
 * New support for general HTTP dependencies - http://fsprojects.github.io/Paket/http-dependencies.html
 * New F# Interactive support - http://fsprojects.github.io/Paket/reference-from-repl.html
 * New `paket find-refs` command - http://fsprojects.github.io/Paket/paket-find-refs.html
-* Migration of NuGet source credentials during `paket convert-from-nuget` - http://fsprojects.github.io/Paket/paket-convert-from-nuget.html#Migrating-NuGet-source-credentials
+* Migration of NuGet source credentials during `paket convert-from-nuget` - http://fsprojects.github.io/Paket/convert-from-nuget-tutorial.html#Migrating-NuGet-source-credentials
 * Bootstrapper uses .NET 4.0 - https://github.com/fsprojects/Paket/pull/355
 * Adding --ignore-constraints to `paket outdated` - https://github.com/fsprojects/Paket/issues/308
 * PERFORMANCE: If `paket add` doesn't change the `paket.dependencies` file then the resolver process will be skipped
@@ -2401,7 +2676,7 @@
 
 #### 0.11.0 - 2014-10-29
 * Build a merged install model with all packages - https://github.com/fsprojects/Paket/issues/297
-* `paket update` command allows to set a version - http://fsprojects.github.io/Paket/paket-update.html#Updating-a-single-package
+* `paket update` command allows to set a version - http://fsprojects.github.io/Paket/paket-update.html#Updating-a-single-package-or-packages-matching-a-pattern
 * `paket.targets` is compatible with specific references files - https://github.com/fsprojects/Paket/issues/301
 * BUGFIX: Paket no longer leaves transitive dependencies in lockfile after remove command - https://github.com/fsprojects/Paket/pull/306
 * BUGFIX: Don't use "global override" for selective update process - https://github.com/fsprojects/Paket/issues/310
@@ -2428,7 +2703,7 @@
 * More portable profiles - https://github.com/fsprojects/Paket/issues/281
 * Added net11 to framework handling - https://github.com/fsprojects/Paket/pull/269
 * Create references for Win8 - https://github.com/fsprojects/Paket/issues/280
-* Detect VS automatic nuget restore and create paket restore - http://fsprojects.github.io/Paket/paket-convert-from-nuget.html#Automated-process
+* Detect VS automatic nuget restore and create paket restore - http://fsprojects.github.io/Paket/convert-from-nuget-tutorial.html#Command-steps
 * `paket convert-from-nuget` doesn't duplicate paket solution items - https://github.com/fsprojects/Paket/pull/286
 * BUGFIX: Paket removes old framework references if during install - https://github.com/fsprojects/Paket/issues/274
 * BUGFIX: Don't let the bootstrapper fail if we already have a paket.exe
@@ -2437,12 +2712,12 @@
 #### 0.8.0 - 2014-10-15
 * Smarter install in project files
 * Paket handles .NET 4.5.2 and .NET 4.5.3 projects - https://github.com/fsprojects/Paket/issues/260
-* New command: `paket update nuget <package id>` - http://fsprojects.github.io/Paket/paket-update.html#Updating-a-single-package
+* New command: `paket update nuget <package id>` - http://fsprojects.github.io/Paket/paket-update.html#Updating-a-single-package-or-packages-matching-a-pattern
 * BUGFIX: Do not expand auth when serializing dependencies file - https://github.com/fsprojects/Paket/pull/259
 * BUGFIX: Create catch all case for unknown portable frameworks
 
 #### 0.7.0 - 2014-10-14
-* Initial support for referencing full github projects - http://fsprojects.github.io/Paket/http-dependencies.html#Referencing-a-GitHub-repository
+* Initial support for referencing full github projects - http://fsprojects.github.io/Paket/github-dependencies.html#Referencing-a-GitHub-repository
 * Allow to use all branches in GitHub sources - https://github.com/fsprojects/Paket/pull/249
 * Initial support for frameworkAssemblies from nuspec - https://github.com/fsprojects/Paket/issues/241
 * Download github source files with correct encoding - https://github.com/fsprojects/Paket/pull/248
@@ -2468,7 +2743,7 @@
 * Supporting dot for references file - http://fsprojects.github.io/Paket/http-dependencies.html
 * Supporting pagination for long NuGet feeds - https://github.com/fsprojects/Paket/issues/223
 * Create a "use exactly this version" operator in order to override package conflicts - http://fsprojects.github.io/Paket/nuget-dependencies.html#Use-exactly-this-version-constraint
-* New `content none` mode in paket.dependencies - http://fsprojects.github.io/Paket/dependencies-file.html#No-content-option
+* New `content none` mode in paket.dependencies - http://fsprojects.github.io/Paket/dependencies-file.html#Controlling-whether-content-files-should-be-copied-to-the-project
 * Allow source files in content folder of NuGet packages
 * No -D needed for Linux installer - https://github.com/fsprojects/Paket/pull/210
 * Content files like `_._`, `*.transform` and `*.pp` are ignored - https://github.com/fsprojects/Paket/issues/207
@@ -2479,7 +2754,7 @@
 * Use credentials from nuget.config on paket convert-from-nuget - https://github.com/fsprojects/Paket/issues/198
 * Deploy fixed targets file - https://github.com/fsprojects/Paket/issues/172
 * New [--pre] and [--strict] modes for paket outdated - http://fsprojects.github.io/Paket/paket-outdated.html
-* New --no-auto-restore option for `convert-from-nuget` command - http://fsprojects.github.io/Paket/paket-convert-from-nuget.html#Automated-process
+* New --no-auto-restore option for `convert-from-nuget` command - http://fsprojects.github.io/Paket/convert-from-nuget-tutorial.html#Command-steps
 * Adding support for new portable profiles
 * paket.exe is now signed
 * Allow to reference .exe files from NuGet packages
@@ -2495,7 +2770,7 @@
 * COSMETICS: Throw better error message if we don't get any versions from NuGet source
 
 #### 0.4.0 - 2014-09-28
-* Resolve dependencies for github modules - http://fsprojects.github.io/Paket/http-dependencies.html#Remote-dependencies
+* Resolve dependencies for github modules - http://fsprojects.github.io/Paket/github-dependencies.html#Remote-dependencies
 * New [--interactive] mode for paket simplify - http://fsprojects.github.io/Paket/paket-simplify.html
 * Don't use version in path for github files.
 * Better error message when a package resolution conflict arises.
@@ -2504,7 +2779,7 @@
 * New command: paket add [--interactive] - http://fsprojects.github.io/Paket/paket-add.html
 * New command: paket simplify - http://fsprojects.github.io/Paket/paket-simplify.html
 * Better Visual Studio integration by using paket.targets file - http://fsprojects.github.io/Paket/paket-auto-restore.html
-* Support for NuGet prereleases - http://fsprojects.github.io/Paket/nuget-dependencies.html#PreReleases
+* Support for NuGet prereleases - http://fsprojects.github.io/Paket/nuget-dependencies.html#Prereleases
 * Support for private NuGet feeds - http://fsprojects.github.io/Paket/nuget-dependencies.html#NuGet-feeds
 * New NuGet package version constraints - http://fsprojects.github.io/Paket/nuget-dependencies.html#Further-version-constraints
 * Respect case sensitivity for package paths for Linux - https://github.com/fsprojects/Paket/pull/137
